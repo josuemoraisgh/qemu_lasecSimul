@@ -62,6 +62,7 @@
 #include "trace.h"
 
 #include "simuliface.h"
+#include "vnext_b.h"
 
 static NotifierList exit_notifiers =
     NOTIFIER_LIST_INITIALIZER(exit_notifiers);
@@ -731,6 +732,20 @@ int qemu_main_loop(void)
     int status = EXIT_SUCCESS;
 
     if (!m_arena) {
+        /* vNext-B maps its own transport, not the legacy arena, and used to fall into the
+         * stock main_loop_wait(): on Windows every sub-ms device timer then waited a whole
+         * ~1 ms poll quantum. An ESP32 I2C transaction completes through such a timer, so
+         * each 31/1/0-byte FIFO slice paid ~0.6 ms (SSD1306 frame ~54 ms instead of ~31 ms).
+         * Use the same precise, BQL-free idle wait as the legacy transport; the Core's
+         * response still wakes the loop through its wait object. */
+        if (vnext_b_active()) {
+            extern bool main_loop_precise_idle_can_block;
+            main_loop_precise_idle_can_block = true;
+            while (!main_loop_should_exit(&status)) {
+                main_loop_timeout(1000);
+            }
+            return status;
+        }
         while (!main_loop_should_exit(&status)) {
             main_loop_wait(false);
         }

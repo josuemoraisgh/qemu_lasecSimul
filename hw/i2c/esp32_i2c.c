@@ -38,9 +38,10 @@ void esp32_i2c_vnext_complete(uint32_t bus, uint32_t status, uint32_t first_nack
     s->burstFirstNack = first_nack;
     s->burstRxLen = rx_len > 32 ? 32 : rx_len;
     if (s->burstRxLen && rx) memcpy(s->burstRxBuf, rx, s->burstRxLen);
-    const uint64_t duration = s->period_ns +
-        (uint64_t)(s->burstWriteCmdCount + s->burstReadCmdCount) * (9 * s->period_ns) +
-        (s->burstReadCmdCount ? 0 : s->period_ns) + stretch_ns;
+    /* Wire time per BYTE, as the legacy mailbox reserves it (the former formula counted
+     * commands: a 31-byte WRITE cost 2 bit periods instead of 279, so an SSD1306 frame
+     * ran ~2.5x faster than a real 400 kHz bus once the reply latency was removed). */
+    const uint64_t duration = s->vnextBurstNs + stretch_ns;
     timer_mod(&s->event_timer, getQemu_ns() + duration);
 }
 
@@ -174,6 +175,8 @@ static bool esp32_i2c_try_burst(Esp32I2CState *s)
     req.rx_len = plan.rxBytes;
 
     if (vnext_b_active()) {
+        s->vnextBurstNs = s->period_ns + (uint64_t)(plan.txBytes + plan.rxBytes) * (9 * s->period_ns) +
+                          (plan.stop ? s->period_ns : 0);
         if (!vnext_b_i2c_submit(s->busIndex, 1u | (plan.rxBytes ? 4u : 0u) |
                                 (logicalStop ? 2u : 0u), s->period_ns, txbuf,
                                 plan.txBytes, plan.rxBytes)) return false;
@@ -249,6 +252,7 @@ static bool esp32_i2c_try_read_burst(Esp32I2CState *s)
     uint8_t address = fifo8_num_used(&s->tx_fifo) ? fifo8_peek(&s->tx_fifo) :
                       (uint8_t)(s->burstAddressByte | 1u);
     if (!(address & 1u) || !vnext_b_active()) return false;
+    s->vnextBurstNs = s->period_ns + (uint64_t)(1u + rxBytes) * (9 * s->period_ns) + s->period_ns;
     if (!vnext_b_i2c_submit(s->busIndex, 1u | 2u | 4u, s->period_ns,
                             &address, 1, rxBytes)) return false;
     if (fifo8_num_used(&s->tx_fifo)) fifo8_pop(&s->tx_fifo);
@@ -294,6 +298,8 @@ static bool esp32_i2c_try_continuation_burst(Esp32I2CState *s)
     const bool logicalStop = !partial && (plan.stop || terminalOpcode == I2C_OPCODE_END);
 
     if (vnext_b_active()) {
+        s->vnextBurstNs = (uint64_t)(payloadBytes + plan.rxBytes) * (9 * s->period_ns) +
+                          (logicalStop ? s->period_ns : 0);
         const bool submitted = vnext_b_i2c_submit(s->busIndex, (plan.rxBytes ? 4u : 0u) |
                                                    (logicalStop ? 2u : 0u), s->period_ns, txbuf,
                                                    payloadBytes + 1, plan.rxBytes);

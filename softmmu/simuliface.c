@@ -749,7 +749,11 @@ extern bool (*main_loop_idle_wake_hook)(void);
  * do próximo timer quando o Core pede uma IRQ ou encerra o Run (ver qemu_main_loop()). */
 static bool simuMainLoopWakeRequested(void)
 {
-    return !m_arena || !m_arena->running || m_arena->irqNumber;
+    /* vNext-B has no legacy arena: Core requests arrive through the loop's wait objects,
+     * which the idle wait already polls. Returning true here would end every idle wait at
+     * once and spin the main loop with the BQL taken. */
+    if (!m_arena) return !vnext_b_active();
+    return !m_arena->running || m_arena->irqNumber;
 }
 
 uint64_t getQemu_ns(void)
