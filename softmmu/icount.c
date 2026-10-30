@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/cutils.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
@@ -35,6 +36,7 @@
 #include "qemu/seqlock.h"
 #include "sysemu/replay.h"
 #include "sysemu/runstate.h"
+#include "vnext_b.h"
 #include "hw/core/cpu.h"
 #include "sysemu/cpu-timers.h"
 #include "sysemu/cpu-throttle.h"
@@ -270,10 +272,25 @@ static void icount_adjust_vm(void *opaque)
     icount_adjust();
 }
 
+/* Instruction budget for `count` ns of virtual time. icount_to_ns() converts instructions to time
+ * with ps_per_inst (the guest's real CPU period), so the inverse must use it too: the stock
+ * "shift" conversion handed TCG a budget unrelated to the actual clock and virtual timers fired
+ * late (budget too large) or the vCPU exited needlessly often (too small). */
 int64_t icount_round(int64_t count)
 {
-    int shift = qatomic_read(&timers_state.icount_time_shift);
-    return (count + (1 << shift) - 1) >> shift;
+    const double ps = ps_per_inst;
+    if (ps <= 0) {
+        int shift = qatomic_read(&timers_state.icount_time_shift);
+        return (count + (1 << shift) - 1) >> shift;
+    }
+    return (int64_t)ceil((double)count * 1000.0 / ps);
+}
+
+void icount_set_ps_per_inst(double ps)
+{
+    if (ps > 0) {
+        ps_per_inst = ps;
+    }
 }
 
 static void icount_warp_rt(void)
@@ -349,6 +366,10 @@ void icount_start_warp_timer(void)
      * do not fire, so computing the deadline does not make sense.
      */
     if (!runstate_is_running()) {
+        return;
+    }
+    /* VNEXT_B lockstep hold: the clock stays at the sync instant until the Core caught up. */
+    if (vnext_b_lockstep_hold()) {
         return;
     }
 

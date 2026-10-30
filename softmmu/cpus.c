@@ -47,6 +47,7 @@
 #include "hw/hw.h"
 #include "qemu/timer.h"
 #include "trace.h"
+#include "vnext_b.h"
 
 #ifdef CONFIG_LINUX
 
@@ -88,7 +89,7 @@ bool cpu_thread_is_idle(CPUState *cpu)
     if (cpu->stop || !cpu_work_list_empty(cpu)) {
         return false;
     }
-    if (cpu_is_stopped(cpu)) {
+    if (cpu_is_stopped(cpu) || vnext_b_lockstep_hold()) {
         return true;
     }
     if (!cpu->halted || cpu_has_work(cpu)) {
@@ -284,7 +285,7 @@ int vm_shutdown(void)
 
 bool cpu_can_run(CPUState *cpu)
 {
-    if (cpu->stop) {
+    if (cpu->stop || vnext_b_lockstep_hold()) {
         return false;
     }
     if (cpu_is_stopped(cpu)) {

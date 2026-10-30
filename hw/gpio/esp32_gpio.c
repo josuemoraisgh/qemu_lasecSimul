@@ -21,6 +21,7 @@
 #include "hw/gpio/esp32_gpio.h"
 
 #include "../softmmu/simuliface.h"
+#include "../softmmu/vnext_b.h"
 
 
 #define GPIO_OFFSET 0x3FF44000
@@ -120,6 +121,16 @@ void esp32_gpio_vnext_bind( Esp32GpioState *s )
     vnext_gpio_instance = s;
 }
 
+bool esp32_gpio_vnext_irq_armed( void )
+{
+    if( !vnext_gpio_instance ) return false;
+    for( int pin = 0; pin < 40; ++pin ){
+        const uint32_t conf = vnext_gpio_instance->gpio_pin[pin];
+        if( GPIO_PIN_INT_TYPE( conf ) && (conf & 0x3E000u) ) return true;
+    }
+    return false;
+}
+
 /* Called from vnext_b.c's C2A consumer (main loop, BQL held) for each GPIO_IN / GPIO_IN1 word the
  * Core publishes when a pad changes level. */
 void esp32_gpio_vnext_input( uint64_t address, uint64_t value )
@@ -144,10 +155,12 @@ static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
         case 0x2C: r = gpioS->gpio_enable1;     break; //GPIO_ENABLE1_REG
         case 0x38: r = gpioS->strap_mode;       break; //A_GPIO_STRAP:
         case 0x3C:                                     //GPIO_IN_REG
+            vnext_b_lockstep_input_barrier();
             readInput( gpioS, 0 );   // Read pins
             r = gpioS->gpio_in[0];
             break;
         case 0x40:                                     //GPIO_IN1_REG
+            vnext_b_lockstep_input_barrier();
             readInput( gpioS, 1 );   // Read pins
             r = gpioS->gpio_in[1];
             break;

@@ -57,6 +57,8 @@ void icount_configure(QemuOpts *opts, Error **errp);
 
 /* used by tcg vcpu thread to calc icount budget */
 int64_t icount_round(int64_t count);
+/* LasecSimul: virtual ps per retired instruction (= the guest CPU clock period). */
+void icount_set_ps_per_inst(double ps);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);

@@ -28,6 +28,12 @@ typedef enum {
 
 int vnext_b_main(int argc, char **argv);
 bool vnext_b_active(void);
+/* Exact lockstep (see vnext_b.c): true while every vCPU is held, virtual clock frozen, waiting for
+ * the Core. cpu_can_run()/cpu_thread_is_idle() and the icount warp honour it. */
+bool vnext_b_lockstep_hold(void);
+/* Called by the GPIO model right before it reads GPIO_IN/GPIO_IN1 for a guest load. May not
+ * return: syncs with the Core and replays the load (cpu_loop_exit_restore). */
+void vnext_b_lockstep_input_barrier(void);
 VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value);
 uint64_t vnext_b_gpio_read(uint64_t address);
 uint64_t vnext_b_register_read(uint64_t address);

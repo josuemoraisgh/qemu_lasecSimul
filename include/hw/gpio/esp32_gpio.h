@@ -47,3 +47,6 @@ typedef struct Esp32GpioClass {
  * interrupts fire on the edge like the real chip instead of only when the guest polls GPIO_IN. */
 void esp32_gpio_vnext_bind(Esp32GpioState *s);
 void esp32_gpio_vnext_input(uint64_t address, uint64_t value);
+/* True when some pin has a GPIO interrupt armed (INT_TYPE set and an INT_ENA bit), i.e. the guest
+ * can see a pad edge without reading GPIO_IN. Used by the VNEXT_B exact lockstep. */
+bool esp32_gpio_vnext_irq_armed(void);

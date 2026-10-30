@@ -720,6 +720,12 @@ void updtCpuFreqHz( uint32_t clock_Hz )
     if (!m_arena) {
         period_ns = 50000;
         period_ps = 1000 * period_ns;
+        /* vNext-B has no legacy arena to carry ps_per_inst to the icount warp hook, so the
+         * instruction-counted clock stayed at its 25 ns (40 MHz ROM) default even after the
+         * firmware switched the CPU to 240 MHz: every instruction cost 6x the real chip's time.
+         * Apply the guest's real CPU period directly -- one instruction per CPU cycle, the same
+         * rule the legacy path follows. Without -icount this value is unused. */
+        if (clock_Hz) icount_set_ps_per_inst(ps_instr);
         return;
     }
     if( m_arena->ps_per_inst == ps_instr ) return;
