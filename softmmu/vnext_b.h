@@ -31,6 +31,17 @@ bool vnext_b_active(void);
 /* Exact lockstep (see vnext_b.c): true while every vCPU is held, virtual clock frozen, waiting for
  * the Core. cpu_can_run()/cpu_thread_is_idle() and the icount warp honour it. */
 bool vnext_b_lockstep_hold(void);
+/* Per-vCPU clocks (softmmu/icount.c): a vCPU ahead of the global clock that needs a sync waits for
+ * the others to reach its instant. True for that vCPU meanwhile (cpu_can_run()/cpu_thread_is_idle()). */
+bool vnext_b_lockstep_sync_wait(CPUState *cpu);
+/* Any vCPU waiting for its sync instant (the icount warp must not move the clock past it). */
+bool vnext_b_lockstep_sync_pending(void);
+/* Earliest instant (QEMU_CLOCK_VIRTUAL, ns) another vCPU waits to sync at, 0 if none: `cpu` must stop
+ * there so the global clock reaches it. */
+int64_t vnext_b_lockstep_sync_limit_ns(CPUState *cpu);
+/* RR TCG loop, BQL held, between vCPU executions: issues a waiting sync once the global clock
+ * reached its instant. */
+void vnext_b_lockstep_sync_poll(void);
 /* Called by the GPIO model right before it reads GPIO_IN/GPIO_IN1 for a guest load. May not
  * return: syncs with the Core and replays the load (cpu_loop_exit_restore). */
 void vnext_b_lockstep_input_barrier(void);

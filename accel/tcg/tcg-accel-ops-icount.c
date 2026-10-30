@@ -34,6 +34,19 @@
 #include "tcg-accel-ops-icount.h"
 #include "tcg-accel-ops-rr.h"
 
+/* ns from the global virtual clock to the next timer (INT32_MAX when none or further). */
+static int64_t icount_get_deadline_ns(void)
+{
+    int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL);
+
+    deadline = qemu_soonest_timeout(deadline,
+            qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME, QEMU_TIMER_ATTR_ALL));
+    if ((deadline < 0) || (deadline > INT32_MAX)) {
+        deadline = INT32_MAX;
+    }
+    return deadline;
+}
+
 static int64_t icount_get_limit(void)
 {
     int64_t deadline;
@@ -116,7 +129,10 @@ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 
     replay_mutex_lock();
 
-    cpu->icount_budget = MIN(icount_get_limit(), cpu_budget);
+    /* LasecSimul: each vCPU runs on its own clock (softmmu/icount.c), up to the next timer seen from
+     * the global clock -- not a share of one budget, which made a busy pair of cores half as fast. */
+    cpu->icount_budget = replay_mode == REPLAY_MODE_PLAY ? MIN(icount_get_limit(), cpu_budget)
+                                                         : icount_cpu_budget(cpu, icount_get_deadline_ns());
     insns_left = MIN(0xffff, cpu->icount_budget);
     cpu_neg(cpu)->icount_decr.u16.low = insns_left;
     cpu->icount_extra = cpu->icount_budget - insns_left;

@@ -62,6 +62,13 @@ void icount_set_ps_per_inst(double ps);
 /* LasecSimul: VNEXT_B real-time lockstep -- each instruction costs `dilation` (>= 1) CPU periods.
  * Call only while no vCPU executes (the instruction budget in flight uses the old rate). */
 void icount_set_time_dilation(double dilation);
+/* LasecSimul (see softmmu/icount.c): instructions `cpu` may execute on its own clock before the next
+ * timer (`deadline_ns` from the global clock), the vCPU quantum or a pending lockstep sync. */
+int64_t icount_cpu_budget(CPUState *cpu, int64_t deadline_ns);
+/* LasecSimul: `cpu` got no budget because it is ahead of a slower vCPU -- idle until it catches up. */
+bool icount_cpu_waits(CPUState *cpu);
+/* LasecSimul: QEMU_CLOCK_VIRTUAL outside guest execution -- the slowest vCPU that is not halted. */
+int64_t icount_get_global_ns(void);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);

@@ -173,6 +173,15 @@ static void esp32_efuse_read_op(Esp32EfuseState *s)
         s->efuse_rd.blk0[1] = 0x00c40a24;
         s->efuse_rd.blk0[2] = 0xfe1001;
     }
+    /* CK8M_FREQ (BLK0 word 4, bits 7:0) is programmed at the factory with the RC_FAST frequency in
+     * 100 kHz units. The boot ROM's ets_get_detected_xtal_freq() computes the crystal as
+     * RTC calibration (XTAL cycles per 8MD256 cycle) * 15625 * CK8M_FREQ / 40; with the field blank
+     * it gets 0, falls back to 26 MHz and programs UART0 for a 26 MHz crystal, so the boot banner
+     * leaves the pad at 177 kbaud instead of 115200 on a 40 MHz board. esp32_timg models RC_FAST at
+     * 8 MHz, so a blank field gets 80: the ROM then detects the 40 MHz crystal, as on the chip. */
+    if ((s->efuse_rd.blk0[4] & 0xffu) == 0) {
+        s->efuse_rd.blk0[4] |= 80u;
+    }
 
     memset(&s->efuse_rd_dis, 0, sizeof(s->efuse_rd_dis));
     memset(&s->efuse_wr_dis, 0, sizeof(s->efuse_wr_dis));

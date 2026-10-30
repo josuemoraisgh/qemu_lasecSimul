@@ -89,7 +89,8 @@ bool cpu_thread_is_idle(CPUState *cpu)
     if (cpu->stop || !cpu_work_list_empty(cpu)) {
         return false;
     }
-    if (cpu_is_stopped(cpu) || vnext_b_lockstep_hold()) {
+    if (cpu_is_stopped(cpu) || vnext_b_lockstep_hold() || vnext_b_lockstep_sync_wait(cpu) ||
+        (icount_enabled() && icount_cpu_waits(cpu))) {
         return true;
     }
     if (!cpu->halted || cpu_has_work(cpu)) {
@@ -285,7 +286,7 @@ int vm_shutdown(void)
 
 bool cpu_can_run(CPUState *cpu)
 {
-    if (cpu->stop || vnext_b_lockstep_hold()) {
+    if (cpu->stop || vnext_b_lockstep_hold() || vnext_b_lockstep_sync_wait(cpu)) {
         return false;
     }
     if (cpu_is_stopped(cpu)) {

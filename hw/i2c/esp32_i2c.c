@@ -219,6 +219,7 @@ static bool esp32_i2c_try_burst(Esp32I2CState *s)
         s->burstActive = true;
         s->burstPartial = false;
         s->burstStop = logicalStop;
+        s->burstBusHeld = !plan.stop;
         s->burstAddressAck = false;
         s->burstFirstNack = UINT32_MAX;
         s->burstRxLen = 0;
@@ -306,6 +307,7 @@ static bool esp32_i2c_try_read_burst(Esp32I2CState *s)
     s->burstActive = true;
     s->burstPartial = false;
     s->burstStop = wireStop;
+    s->burstBusHeld = !wireStop;
     s->burstAddressByte = address;
     s->burstAddressValid = true;
     s->burstAddressAck = false;
@@ -356,6 +358,7 @@ static bool esp32_i2c_try_continuation_burst(Esp32I2CState *s)
                                                    s->period_ns, txbuf,
                                                    payloadBytes + 1, plan.rxBytes);
         if (!submitted) return false;
+        s->burstBusHeld = partial || !plan.stop;
         if (partial) {
             s->cmd_reg[s->lastCMD] = (s->cmd_reg[s->lastCMD] & ~0xffu) | 1u;
         }
@@ -407,6 +410,34 @@ static bool esp32_i2c_try_continuation_burst(Esp32I2CState *s)
     return true;
 }
 
+/* STOP numa lista so' dele, depois de uma lista fechada por END (o ESP-IDF termina assim algumas
+ * escritas). Se o Core executou o BATCH anterior no fio, o barramento esta' retido -- SCL baixo -- e
+ * so' este STOP o solta, como no chip. Antes ele nao ia ao Core (so' o executor byte a byte o
+ * espelhava) e o SCL ficava em 0 V ate' a transacao seguinte. Num barramento de transferencia
+ * direta e' so' a fronteira da transacao. O tempo do STOP no fio continua cobrado pelo caso STOP. */
+static bool esp32_i2c_try_stop_burst(Esp32I2CState *s)
+{
+    /* O endereco so' identifica o alvo (sem START); vale o ultimo selecionado, mesmo depois de um
+     * reset do FIFO -- o barramento do Core continua retido ate' um STOP ou um START novo. */
+    if (!vnext_b_active() || !s->burstBusHeld) return false;
+    uint8_t address = s->burstAddressByte;
+    s->vnextBurstNs = 0;
+    s->vnextBurstSubmitNs = getQemu_ns();
+    if (!vnext_b_i2c_submit(s->busIndex, 2u | VNEXT_I2C_WIRE_STOP | ((address & 1u) ? 4u : 0u),
+                            s->period_ns, &address, 1, 0)) return false;
+    s->burstBusHeld = false;
+    s->burstStopOnly = true;
+    s->burstActive = true;
+    s->burstPartial = false;
+    s->burstStop = true;
+    s->burstAddressAck = false;
+    s->burstFirstNack = UINT32_MAX;
+    s->burstRxLen = 0;
+    s->burstWriteCmdCount = 0;
+    s->burstReadCmdCount = 0;
+    return true;
+}
+
 /* Opt-in gate for the per-operation I2C diagnostics below.  DECISION-003
  * requires per-operation I2C diagnostic output to be off by default; the two
  * ackERR sites had been reported as fixed but were still unconditional, and
@@ -441,6 +472,12 @@ static void esp32_i2c_trace_rejected_plan(Esp32I2CState *s)
 static void esp32_i2c_finish_burst(Esp32I2CState *s)
 {
     s->burstActive = false;
+    if (s->burstStopOnly) {
+        /* O STOP nao tem ACK: o estado do ultimo byte fica como estava. */
+        s->burstStopOnly = false;
+        esp32_i2c_do_transaction(s);
+        return;
+    }
 
     const bool ackERR = !s->burstAddressAck || (s->burstFirstNack != UINT32_MAX);
     s->sr_reg &= ~1;
@@ -618,6 +655,9 @@ static void esp32_i2c_do_transaction( void* opaque )
                 return;
             }
             s->electricalBusOpen = false;
+            s->burstBusHeld = false;
+        } else if (esp32_i2c_try_stop_burst(s)) {
+            return; /* esp32_i2c_finish_burst() volta a este STOP quando o Core responder */
         }
         time = (3*s->period_ns)/2;
     }break;
@@ -856,6 +896,7 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
             s->burstActive = false;
             s->burstPartial = false;
             s->burstStop = false;
+            s->burstStopOnly = false;
             s->burstAddressValid = false;
             s->sr_reg &= ~(1 << 4);      /* I2C_BUS_BUSY */
             s->int_raw_reg &= ~(1 << 6); /* I2C_BYTE_TRANS */
@@ -969,6 +1010,8 @@ static void esp32_i2c_reset(DeviceState * dev)
     s->vnextContinuationBacklogged = false;
     s->burstActive = false;
     s->burstStop = false;
+    s->burstBusHeld = false;
+    s->burstStopOnly = false;
     s->burstAddressValid = false;
     s->electricalBusOpen = false;
     s->trans_ongoing = false;

@@ -47,6 +47,11 @@ typedef struct Esp32I2CState {
     bool burstAddressValid;
     bool burstPartial;
     bool burstStop;
+    /* vNext-B: o ultimo BATCH terminou sem STOP no fio (lista fechada por END). Se o Core o
+     * executou eletricamente, o barramento esta retido (SCL baixo) ate' um STOP chegar. */
+    bool burstBusHeld;
+    /* O burst em voo e' so' o STOP de um barramento retido (esp32_i2c_try_stop_burst). */
+    bool burstStopOnly;
     uint8_t burstAddressByte;
     uint32_t burstFirstNack;
     uint32_t burstWriteCmdCount;

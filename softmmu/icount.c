@@ -85,6 +85,100 @@ static int64_t icount_get_executed(CPUState *cpu)
 }
 
 /*
+ * LasecSimul: one virtual clock per vCPU. On the chip the two cores run in parallel: N instructions
+ * take the same time on one core whether the other is busy or idle. Single-threaded TCG runs the
+ * vCPUs in turn, and stock icount charged every instruction of both to the one counter that is the
+ * clock, so each core of a busy pair ran at half speed (measured: a loop took 75.8 ms on one core
+ * alone and 140-151 ms on either core with both busy). Now:
+ *  - each vCPU has its own clock (ns, without qemu_icount_bias), advanced by its own instructions at
+ *    the ps_per_inst in effect when they executed;
+ *  - QEMU_CLOCK_VIRTUAL is that clock inside guest execution (MMIO timestamps, CCOUNT, timer
+ *    reads); everywhere else (timers, bottom halves, the main loop, what the Core is told) it is the
+ *    global clock: the clock of the slowest vCPU that is not halted. Every event a vCPU publishes is
+ *    at or after it, so nothing older can still appear;
+ *  - a halted vCPU (waiti) leaves that minimum and rejoins at the global clock when it runs again;
+ *  - while two vCPUs run, neither may get more than ICOUNT_CPU_QUANTUM_NS ahead of the slowest (see
+ *    icount_cpu_budget): shared memory is visible at once, so this bounds how early or late one core
+ *    can see what the other wrote. Interrupts between cores are exact: raising one kicks the running
+ *    vCPU out, and the woken one rejoins at that instant (icount_cpu_on_timeline);
+ *  - with lockstep, a vCPU ahead of the global clock that needs a sync waits for the others to reach
+ *    its instant (vnext_b.c, vnext_sync_wait_ns): the Core still sees every event in time order;
+ *  - qemu_icount keeps counting every executed instruction: host work, as vnext_rt_step measures it.
+ */
+#define ICOUNT_CPU_CLOCKS 8
+/* 10 us: ~2400 instructions per turn at 240 MHz. At 2 us the RR switches took about half of the host
+ * time while both cores were busy (TCG in tcg_cpus_exec 54% of the window, 183 MIPS against ~430 at
+ * 10 us); the old shared clock let one core run whole slices of up to a tick (1 ms) alone. */
+#define ICOUNT_CPU_QUANTUM_NS 10000.0
+/* LASECSIMUL_ICOUNT_QUANTUM_NS overrides the quantum (diagnostics). */
+static double icount_cpu_quantum_ns(void)
+{
+    static double quantum = -1.0;
+    if (quantum < 0.0) {
+        const char *v = getenv("LASECSIMUL_ICOUNT_QUANTUM_NS");
+        const double parsed = v && *v ? strtod(v, NULL) : 0.0;
+        quantum = parsed > 0.0 ? parsed : ICOUNT_CPU_QUANTUM_NS;
+    }
+    return quantum;
+}
+static double icount_cpu_ns[ICOUNT_CPU_CLOCKS];
+static double icount_global_ns;
+/* A vCPU with nothing to run because it is ahead of a slower one (quantum, timer or sync instant
+ * reached on its own clock): idle until the others catch up (cpu_thread_is_idle), and the icount
+ * warp must not move the clock while it waits -- it would skip time this vCPU never executed. */
+static bool icount_cpu_waiting[ICOUNT_CPU_CLOCKS];
+
+static double *icount_cpu_clock(CPUState *cpu)
+{
+    return cpu->cpu_index >= 0 && cpu->cpu_index < ICOUNT_CPU_CLOCKS ? &icount_cpu_ns[cpu->cpu_index]
+                                                                     : &icount_global_ns;
+}
+
+/* A vCPU on the timeline: running, or halted with work pending (an interrupt raised by a timer or
+ * by the other core) -- it wakes at the instant the work appeared, not whenever the RR loop next
+ * gets to it, so it rejoins right away instead of letting the other core run on unbounded.
+ * A vCPU suspended by a device model (cpu_stop_current: flash access with the cache disabled by
+ * the other core, a full lane, an I2C reply) is stalled in time, like the core it models: the clock
+ * goes on without it and it rejoins at the global clock when resumed. Holding the clock at its
+ * instant froze the other core within a quantum of it -- often the core that has to release it
+ * (re-enable the cache): the class sketch crawled at a few MIPS and stopped 0.7 s after boot.
+ * A vCPU waiting for its own lockstep sync instant does hold the clock there (vnext_sync_wait_ns). */
+static bool icount_cpu_on_timeline(CPUState *cpu)
+{
+    if (vnext_b_lockstep_sync_wait(cpu)) {
+        return true;
+    }
+    if (cpu->stop || cpu->stopped) {
+        return false;
+    }
+    return !cpu->halted || cpu_has_work(cpu);
+}
+
+/* Lowest clock among vCPUs on the timeline; the global clock never goes back. */
+static void icount_update_global_locked(void)
+{
+    CPUState *cpu;
+    double lowest = -1.0;
+
+    CPU_FOREACH(cpu) {
+        if (!icount_cpu_on_timeline(cpu)) {
+            continue;
+        }
+        double *own = icount_cpu_clock(cpu);
+        if (*own < icount_global_ns) {
+            *own = icount_global_ns; /* woken or resumed now: rejoins here */
+        }
+        const double t = *own;
+        if (lowest < 0.0 || t < lowest) {
+            lowest = t;
+        }
+    }
+    if (lowest > icount_global_ns) {
+        icount_global_ns = lowest;
+    }
+}
+
+/*
  * Update the global shared timer_state.qemu_icount to take into
  * account executed instructions. This is done by the TCG vCPU
  * thread so the main-loop can see time has moved forward.
@@ -96,6 +190,81 @@ static void icount_update_locked(CPUState *cpu)
 
     qatomic_set_i64(&timers_state.qemu_icount,
                     timers_state.qemu_icount + executed);
+    if (executed > 0) {
+        *icount_cpu_clock(cpu) += (double)executed * ps_per_inst / 1000.0;
+    }
+    icount_update_global_locked();
+}
+
+int64_t icount_cpu_budget(CPUState *cpu, int64_t deadline_ns)
+{
+    CPUState *other;
+    bool other_running = false;
+    double left;
+
+    seqlock_write_lock(&timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock);
+    icount_update_global_locked(); /* a vCPU woken since the last slice rejoins first */
+    double *own = icount_cpu_clock(cpu);
+    if (*own < icount_global_ns) {
+        *own = icount_global_ns; /* a halted vCPU rejoins the timeline */
+    }
+    double until = icount_global_ns + (double)deadline_ns;
+    CPU_FOREACH(other) {
+        if (other != cpu && icount_cpu_on_timeline(other)) {
+            other_running = true;
+        }
+    }
+    if (other_running && icount_global_ns + icount_cpu_quantum_ns() < until) {
+        until = icount_global_ns + icount_cpu_quantum_ns();
+    }
+    /* Lockstep: a sync another vCPU is waiting for -- reach that instant exactly, not past it. */
+    const int64_t sync_ns = vnext_b_lockstep_sync_limit_ns(cpu);
+    if (sync_ns > 0) {
+        const double sync_at = (double)(sync_ns - qatomic_read_i64(&timers_state.qemu_icount_bias));
+        if (sync_at < until) {
+            until = sync_at;
+        }
+    }
+    left = until - *own;
+    if (cpu->cpu_index >= 0 && cpu->cpu_index < ICOUNT_CPU_CLOCKS) {
+        qatomic_set(&icount_cpu_waiting[cpu->cpu_index], left <= 0.0 && *own > icount_global_ns);
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock);
+    return left > 0.0 ? icount_round((int64_t)ceil(left)) : 0;
+}
+
+/* Live, not just the flag: once the slower vCPU halts or catches up, this one is the slowest and
+ * must run (a stale flag left the RR thread asleep with nothing able to wake it). */
+static bool icount_cpu_index_waits(int index)
+{
+    return qatomic_read(&icount_cpu_waiting[index]) && icount_cpu_ns[index] > icount_global_ns;
+}
+
+bool icount_cpu_waits(CPUState *cpu)
+{
+    return cpu->cpu_index >= 0 && cpu->cpu_index < ICOUNT_CPU_CLOCKS && icount_cpu_index_waits(cpu->cpu_index);
+}
+
+static bool icount_any_cpu_waits(void)
+{
+    for (int i = 0; i < ICOUNT_CPU_CLOCKS; i++) {
+        if (icount_cpu_index_waits(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t icount_get_global_ns(void)
+{
+    int64_t time_ns;
+    unsigned start;
+
+    do {
+        start = seqlock_read_begin(&timers_state.vm_clock_seqlock);
+        time_ns = qatomic_read_i64(&timers_state.qemu_icount_bias) + (int64_t)icount_global_ns;
+    } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
+    return time_ns;
 }
 
 /*
@@ -133,10 +302,14 @@ static int64_t icount_get_raw_locked(void)
 
 static int64_t icount_get_ns_locked(void) // -------------------------------------------
 {
-    int64_t icount = icount_get_raw_locked();
-    //printf( "Qemu: icount_get_locked %li %li\n", timers_state.qemu_icount_bias, icount );
-    return qatomic_read_i64( &timers_state.qemu_icount_bias ) + icount_to_ns(icount );
-    //return icount_to_ns(icount);
+    CPUState *cpu = current_cpu;
+    double time_ns = icount_global_ns;
+
+    icount_get_raw_locked(); /* accounts what the running vCPU has executed so far */
+    if (cpu && cpu->running) {
+        time_ns = *icount_cpu_clock(cpu);
+    }
+    return qatomic_read_i64(&timers_state.qemu_icount_bias) + (int64_t)time_ns;
 }
 
 int64_t icount_get_raw(void)
@@ -383,8 +556,10 @@ void icount_start_warp_timer(void)
     if (!runstate_is_running()) {
         return;
     }
-    /* VNEXT_B lockstep hold: the clock stays at the sync instant until the Core caught up. */
-    if (vnext_b_lockstep_hold()) {
+    /* VNEXT_B lockstep hold: the clock stays at the sync instant until the Core caught up. A vCPU
+     * waiting for its sync instant (vnext_b_lockstep_sync_pending) is not idle either: the sync is
+     * issued there, not after a warp. */
+    if (vnext_b_lockstep_hold() || vnext_b_lockstep_sync_pending() || icount_any_cpu_waits()) {
         return;
     }
 

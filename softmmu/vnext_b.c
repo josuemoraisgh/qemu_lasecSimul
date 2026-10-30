@@ -264,6 +264,42 @@ static CPUState *vnext_exec_cpu(void) {
     return cpu && qatomic_read(&cpu->running) ? cpu : NULL;
 }
 
+/* Up to where QEMU has proven elapsed for the Core: with -icount each vCPU has its own clock
+ * (softmmu/icount.c), and only up to the global one -- the slowest vCPU that is not halted -- can no
+ * vCPU still publish anything. Without -icount there is one clock. */
+static uint64_t vnext_proven_ns(uint64_t now) {
+    if (!icount_enabled()) return now;
+    const uint64_t global = (uint64_t)icount_get_global_ns();
+    return now < global ? now : global;
+}
+
+/* Lockstep with per-vCPU clocks: a vCPU that needs a sync at an instant ahead of the global clock
+ * (it read GPIO_IN, armed an interrupt, started an I2C transfer) waits there -- not runnable -- while
+ * the other vCPUs run up to that instant (icount_cpu_budget stops them on it); the sync is issued
+ * once the global clock got there, so the Core never passes an instant some vCPU can still publish
+ * before. 0 = not waiting. Indexed by cpu_index, like the lanes. */
+static uint64_t vnext_sync_wait_ns[VNEXT_LANES];
+
+bool vnext_b_lockstep_sync_wait(CPUState *cpu) {
+    return cpu->cpu_index >= 0 && (unsigned)cpu->cpu_index < VNEXT_LANES &&
+           qatomic_read(&vnext_sync_wait_ns[cpu->cpu_index]) != 0;
+}
+
+bool vnext_b_lockstep_sync_pending(void) {
+    for (unsigned i = 0; i < VNEXT_LANES; i++)
+        if (qatomic_read(&vnext_sync_wait_ns[i])) return true;
+    return false;
+}
+
+int64_t vnext_b_lockstep_sync_limit_ns(CPUState *cpu) {
+    uint64_t earliest = 0;
+    for (unsigned i = 0; i < VNEXT_LANES; i++) {
+        const uint64_t at = qatomic_read(&vnext_sync_wait_ns[i]);
+        if (at && (int)i != cpu->cpu_index && (!earliest || at < earliest)) earliest = at;
+    }
+    return (int64_t)earliest;
+}
+
 static unsigned vnext_self_test_init_delay_ms(void)
 {
     const char *value = getenv("LASECSIMUL_VNEXT_B_SELF_TEST_INIT_DELAY_MS");
@@ -573,10 +609,13 @@ VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value) {
             vnext_lockstep_reason_count[1]++;
             vnext_lockstep_request(event->timestamp);
             if (cpu) cpu_exit(cpu);
-        } else if (event->timestamp > qatomic_read(&vnext_control->artifactVirtualTimeNs)) {
+        } else {
             /* Only pads and the GPIO_IN snapshot can change, and the next GPIO_IN read syncs
-             * (dirty). Let the Core follow right behind the guest instead of waiting for it. */
-            qatomic_store_release(&vnext_control->artifactVirtualTimeNs, event->timestamp);
+             * (dirty). Let the Core follow right behind the guest instead of waiting for it -- but
+             * only up to the global clock: the other vCPU may still publish anything after it. */
+            const uint64_t proven = vnext_proven_ns(event->timestamp);
+            if (proven > qatomic_read(&vnext_control->artifactVirtualTimeNs))
+                qatomic_store_release(&vnext_control->artifactVirtualTimeNs, proven);
         }
     }
     if (vnext_lane_credit(lane) == 0) {
@@ -602,8 +641,9 @@ uint64_t vnext_b_gpio_read(uint64_t address) {
      * the Core keeps up with the guest exactly while it watches, like the real pad. */
     if (!vnext_lockstep) {   /* lockstep: vnext_b_lockstep_input_barrier() already synced */
         static uint64_t last_published_ns;
-        const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        if (now - qatomic_read(&last_published_ns) >= VNEXT_INPUT_WATERMARK_MIN_NS) {
+        const uint64_t now = vnext_proven_ns(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        const uint64_t last = qatomic_read(&last_published_ns);
+        if (now > last && now - last >= VNEXT_INPUT_WATERMARK_MIN_NS) {
             qatomic_set(&last_published_ns, now);
             qatomic_store_release(&vnext_control->artifactVirtualTimeNs, now);
             SetEvent(vnext_artifact_event);
@@ -738,7 +778,7 @@ static void vnext_consume_c2a(void) {
         /* Generic C2A byte delivery: payload is deliberately opaque to the
          * transport; the UART model owns its interpretation and FIFO state. */
         if (event->kind == 2 && event->bytes >= 1)
-            esp32_uart_vnext_rx_byte(0, event->payload[0]);
+            esp32_uart_vnext_rx_byte(event->bytes >= 2 ? event->payload[1] : 0, event->payload[0]);
         if (event->kind == 10 && event->bytes >= sizeof(uint64_t) * 2) {
             uint64_t address = 0, value = 0;
             memcpy(&address, event->payload, sizeof(address));
@@ -807,6 +847,16 @@ bool vnext_b_lockstep_hold(void) { return qatomic_read(&vnext_lockstep_holding);
  * published during the hold and the release must wait for the Core to see it too. */
 static void vnext_lockstep_request(uint64_t now) {
     VnextControl *c = vnext_control;
+    CPUState *cpu = vnext_exec_cpu();
+    if (cpu && !qatomic_read(&vnext_lockstep_holding) && cpu->cpu_index >= 0 &&
+        (unsigned)cpu->cpu_index < VNEXT_LANES && now > (uint64_t)icount_get_global_ns()) {
+        /* This vCPU is ahead of another one: wait at `now` (see vnext_sync_wait_ns). The caller
+         * already leaves cpu_exec() (and replays a load); vnext_b_lockstep_sync_poll() issues the
+         * sync when the global clock gets here. */
+        const uint64_t waiting = qatomic_read(&vnext_sync_wait_ns[cpu->cpu_index]);
+        if (!waiting || now < waiting) qatomic_set(&vnext_sync_wait_ns[cpu->cpu_index], now);
+        return;
+    }
     if (!qatomic_read(&vnext_lockstep_holding)) {
         vnext_lockstep_target_ns = now;
         qatomic_set(&vnext_lockstep_holding, true);
@@ -941,6 +991,11 @@ static void vnext_lockstep_try_release(void) {
         vnext_lockstep_input_horizon_ns = vnext_lockstep_horizon_ns;
     qatomic_set(&vnext_lockstep_dirty, false);
     timer_mod(vnext_lockstep_timer, (int64_t)vnext_lockstep_horizon_ns);
+    /* vCPUs that waited for this instant (or an earlier one) run again, from this very instant. */
+    for (unsigned i = 0; i < VNEXT_LANES; i++) {
+        const uint64_t at = qatomic_read(&vnext_sync_wait_ns[i]);
+        if (at && at <= vnext_lockstep_target_ns) qatomic_set(&vnext_sync_wait_ns[i], 0);
+    }
     qatomic_set(&vnext_lockstep_holding, false);
     if (vnext_lockstep_trace > 0) {
         vnext_lockstep_released_at_ns = get_clock();
@@ -969,6 +1024,17 @@ static void vnext_lockstep_horizon_cb(void *opaque) {
     if (!vnext_lockstep || qatomic_read(&vnext_lockstep_holding)) return;
     vnext_lockstep_reason_count[2]++;
     vnext_lockstep_request(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+void vnext_b_lockstep_sync_poll(void) {
+    if (!vnext_lockstep || qatomic_read(&vnext_lockstep_holding)) return;
+    uint64_t earliest = 0;
+    for (unsigned i = 0; i < VNEXT_LANES; i++) {
+        const uint64_t at = qatomic_read(&vnext_sync_wait_ns[i]);
+        if (at && (!earliest || at < earliest)) earliest = at;
+    }
+    /* Every other vCPU reached the instant (icount_cpu_budget stops them on it) or halted. */
+    if (earliest && (uint64_t)icount_get_global_ns() >= earliest) vnext_lockstep_request(earliest);
 }
 
 /* GPIO_IN/GPIO_IN1 MMIO read (vCPU context, BQL held). The snapshot is exact while the guest has

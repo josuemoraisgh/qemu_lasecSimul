@@ -5,6 +5,7 @@
 #include "hw/registerfields.h"
 #include "hw/misc/esp32_reg.h"
 #include "hw/misc/led.h"
+#include "qemu/timer.h"
 
 #define TYPE_ESP32_LEDC "misc.esp32.ledc"
 #define ESP32_LEDC(obj) OBJECT_CHECK(Esp32LEDCState, (obj), TYPE_ESP32_LEDC)
@@ -19,11 +20,23 @@ typedef struct Esp32LEDCState {
      * CHn DUTY_START, LSTIMERn PARA_UP) already cleared -- what the real peripheral reads back.
      * The raw written value is still mirrored to the Core, which drives the pin waveform. */
     uint32_t regs[ESP32_LEDC_REG_COUNT];
-    uint32_t duty_r[ESP32_LEDC_CHANNEL_CNT];        /* duty latched at the last DUTY_START */
+    uint32_t duty_r[ESP32_LEDC_CHANNEL_CNT];        /* duty in effect once the last update is over */
     int64_t timer_epoch_ns[ESP32_LEDC_TIMER_CNT];   /* virtual time the counter last restarted */
     uint32_t timer_frozen[ESP32_LEDC_TIMER_CNT];    /* counter value while the timer is paused */
+    /* Duty update started by CONF1.DUTY_START (a plain update is a 1-step fade of scale 0): the
+     * start duty takes effect at the first counter overflow, then DUTY_SCALE every DUTY_CYCLE
+     * periods, DUTY_NUM times; DUTY_CHNG_END is raised at the last step. */
+    bool fade_active[ESP32_LEDC_CHANNEL_CNT];
+    uint32_t fade_prev_duty[ESP32_LEDC_CHANNEL_CNT];  /* in effect until the first overflow */
+    uint32_t fade_start_duty[ESP32_LEDC_CHANNEL_CNT];
+    uint32_t fade_conf1[ESP32_LEDC_CHANNEL_CNT];
+    long double fade_first_ns[ESP32_LEDC_CHANNEL_CNT];  /* first overflow after DUTY_START */
+    long double fade_step_ns[ESP32_LEDC_CHANNEL_CNT];   /* DUTY_CYCLE counter periods */
+    int64_t fade_end_ns[ESP32_LEDC_CHANNEL_CNT];        /* last step: DUTY_CHNG_END */
+    QEMUTimer fade_end_timer[ESP32_LEDC_CHANNEL_CNT];
     LEDState led[ESP32_LEDC_CHANNEL_CNT];
     qemu_irq ledc_sync[1];
+    qemu_irq irq;
 } Esp32LEDCState;
 
 REG32(LEDC_CONF_REG, 0x190)

@@ -236,6 +236,8 @@ static void *rr_cpu_thread_fn(void *arg)
              * waking up the I/O thread and waiting for completion.
              */
             icount_handle_deadline();
+            /* Per-vCPU clocks: a sync a vCPU waits for, once the others reached its instant. */
+            vnext_b_lockstep_sync_poll();
 
             cpu_budget = icount_percpu_budget(cpu_count);
         }
@@ -269,6 +271,9 @@ static void *rr_cpu_thread_fn(void *arg)
                     icount_process_data(cpu);
                 }
                 qemu_mutex_lock_iothread();
+                if (icount_enabled()) {
+                    vnext_b_lockstep_sync_poll();
+                }
 
                 if (r == EXCP_DEBUG) {
                     cpu_handle_guest_debug(cpu);

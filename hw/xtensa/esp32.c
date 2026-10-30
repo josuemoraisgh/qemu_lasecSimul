@@ -583,6 +583,8 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_periph_device( sys_mem, &s->gpio, DR_REG_GPIO_BASE);
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->gpio),0,qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
     esp32_gpio_vnext_bind( &s->gpio );
+    /* LEDC: DUTY_CHNG_END of a fade (ledc_fade_start waits for it). */
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->ledc), 0, qdev_get_gpio_in(intmatrix_dev, ETS_LEDC_INTR_SOURCE));
 
     for (int i = 0; i < ESP32_UART_COUNT; ++i)
     {
