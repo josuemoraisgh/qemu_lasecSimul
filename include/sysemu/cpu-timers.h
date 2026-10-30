@@ -59,6 +59,9 @@ void icount_configure(QemuOpts *opts, Error **errp);
 int64_t icount_round(int64_t count);
 /* LasecSimul: virtual ps per retired instruction (= the guest CPU clock period). */
 void icount_set_ps_per_inst(double ps);
+/* LasecSimul: VNEXT_B real-time lockstep -- each instruction costs `dilation` (>= 1) CPU periods.
+ * Call only while no vCPU executes (the instruction budget in flight uses the old rate). */
+void icount_set_time_dilation(double dilation);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);

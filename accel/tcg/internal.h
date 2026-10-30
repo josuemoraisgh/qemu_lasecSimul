@@ -24,6 +24,12 @@
 #define assert_memory_lock()
 #endif
 
+/* LasecSimul: true for the guest PC of an instruction that did I/O in the middle of a TB under
+ * icount (see cpu_io_recompile()). */
+bool tb_io_insn_pc(vaddr pc);
+/* LasecSimul diagnostics, also declared in softmmu/vnext_b.h. */
+uint64_t lasec_tcg_tb_gen_count(bool one_shot, uint64_t *last_one_shot_pc);
+
 #if defined(CONFIG_SOFTMMU) && defined(CONFIG_DEBUG_TCG)
 void assert_no_pages_locked(void);
 #else

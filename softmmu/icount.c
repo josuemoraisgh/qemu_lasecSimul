@@ -286,10 +286,25 @@ int64_t icount_round(int64_t count)
     return (int64_t)ceil((double)count * 1000.0 / ps);
 }
 
+/* ps_per_inst = the guest CPU period (icount_set_ps_per_inst) times the VNEXT_B real-time lockstep
+ * stretch (icount_set_time_dilation, 1 = one instruction per CPU cycle). icount_to_ns() integrates
+ * instruction by instruction, so a change only affects instructions executed after it. */
+static double icount_cpu_ps_per_inst = 25000;
+static double icount_time_dilation = 1.0;
+
 void icount_set_ps_per_inst(double ps)
 {
     if (ps > 0) {
-        ps_per_inst = ps;
+        icount_cpu_ps_per_inst = ps;
+        ps_per_inst = ps * icount_time_dilation;
+    }
+}
+
+void icount_set_time_dilation(double dilation)
+{
+    if (dilation >= 1.0) {
+        icount_time_dilation = dilation;
+        ps_per_inst = icount_cpu_ps_per_inst * dilation;
     }
 }
 

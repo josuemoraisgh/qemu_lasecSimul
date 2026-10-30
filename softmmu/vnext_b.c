@@ -44,9 +44,11 @@ typedef struct VnextControl {
      * byte-layout-identical to that one, appended last so no existing offset shifts). */
     uint64_t artifactVirtualTimeNs;
     /* ABI v1.2 exact lockstep -- byte-identical to lasec_at_control_page's artifact_sync_seq ..
-     * lockstep_reserved (see its doc-comment for the protocol). Only valid when minor >= 2. */
+     * artifact_reserved (see its doc-comment for the protocol). Only valid when minor >= 2. */
     uint64_t artifactSyncSeq, coreSyncSeq, coreTimeNs, coreHorizonNs, coreInputHorizonNs;
-    uint32_t lockstep, lockstepReserved;
+    uint32_t lockstep, lockstepRealtime;
+    uint64_t coreRealtimeScheduleNs;
+    uint32_t artifactCpuDilationQ16, artifactReserved;
 } VnextControl;
 
 static uint8_t *vnext_base;
@@ -223,6 +225,35 @@ static int64_t vnext_lockstep_released_at_ns;
 static int64_t vnext_lockstep_run_ns;
 static uint64_t vnext_lockstep_reason_count[4]; /* read, write, horizon, i2c */
 static void vnext_lockstep_request(uint64_t now);
+
+/* Real-time lockstep (lockstep_realtime). When the host cannot execute the guest fast enough to
+ * keep the Core's real-time schedule (core_realtime_schedule_ns) -- a heavy sketch, or a lab server
+ * shared by many simulations -- each instruction costs more virtual time instead of the whole
+ * simulation falling behind: the CPU behaves as if it had wait states, while timers, peripherals and
+ * every Core sync stay on the same timeline. Once per window of host time, always at a release (the
+ * vCPUs are held, so no instruction budget is in flight with the old rate), the stretch is set from
+ * the progress the window made: it grows only when executing guest code took a large share of the
+ * window (measured around each tcg_cpus_exec(); a vCPU stopped for an I2C reply or for lane credit
+ * is not executing -- and a slow circuit is not fixed by a slower CPU), and it returns to one
+ * instruction per CPU cycle as soon as there is slack. */
+#define VNEXT_RT_WINDOW_NS (10 * 1000 * 1000)   /* host time per controller step */
+#define VNEXT_RT_STALE_NS (500 * 1000 * 1000)   /* a longer window (pause, reload) says nothing */
+#define VNEXT_RT_LATE_NS (2 * 1000 * 1000)      /* behind the schedule by more than this = late */
+#define VNEXT_RT_CATCHUP_NS (200 * 1000 * 1000) /* host time over which lag is recovered */
+#define VNEXT_RT_MAX_STEP 4.0
+#define VNEXT_RT_MAX_DILATION 64.0
+static bool vnext_rt;
+static double vnext_rt_dilation = 1.0;
+static int64_t vnext_rt_window_host_ns; /* 0 = no window open */
+static int64_t vnext_rt_window_exec_ns;  /* added by the vCPU thread, taken by the main loop */
+static uint64_t vnext_rt_window_schedule_ns, vnext_rt_window_core_ns;
+static uint64_t vnext_rt_windows;
+/* Instructions per host second of straight guest code (peak with slow decay). Execution time beyond
+ * instructions / this -- translating new code, a device model doing host I/O -- does not shrink
+ * when instructions cost more virtual time, so it never counts toward the stretch. */
+static double vnext_rt_peak_ips = 20e6;
+static int64_t vnext_rt_window_icount;
+static int64_t vnext_rt_trace_slices; /* LASECSIMUL_LOCKSTEP_TRACE only */
 
 /* The vCPU executing the current guest access, or NULL for a timer or bottom half. With
  * single-threaded TCG (-icount), QEMU_CLOCK_VIRTUAL timers run in the vCPU thread between
@@ -796,6 +827,99 @@ static void vnext_lockstep_request(uint64_t now) {
     SetEvent(vnext_artifact_event);
 }
 
+static void vnext_rt_open_window(int64_t host_now, uint64_t schedule, uint64_t core) {
+    vnext_rt_window_host_ns = host_now;
+    vnext_rt_window_schedule_ns = schedule;
+    vnext_rt_window_core_ns = core;
+    vnext_rt_window_icount = icount_get_raw();
+}
+
+void vnext_b_lockstep_account_exec(int64_t host_ns) {
+    if (vnext_rt && host_ns > 0) qatomic_add(&vnext_rt_window_exec_ns, host_ns);
+    if (vnext_lockstep_trace > 0) qatomic_inc(&vnext_rt_trace_slices);
+}
+
+static void vnext_rt_apply(double dilation) {
+    if (dilation < 1.0) dilation = 1.0;
+    if (dilation > VNEXT_RT_MAX_DILATION) dilation = VNEXT_RT_MAX_DILATION;
+    if (dilation == vnext_rt_dilation) return;
+    vnext_rt_dilation = dilation;
+    icount_set_time_dilation(dilation);
+    qatomic_set(&vnext_control->artifactCpuDilationQ16, (uint32_t)(dilation * 65536.0));
+}
+
+/* One controller step (see vnext_rt), at a release, vCPUs held. `schedule` and `core` were published
+ * together by the Core: where the simulation should be by the real-time clock, and where it is. */
+static void vnext_rt_step(int64_t host_now, uint64_t schedule, uint64_t core) {
+    if (!vnext_rt) return;
+    if (!schedule) { /* no real-time pacing (unlimited speed): exact instruction timing */
+        vnext_rt_window_host_ns = 0;
+        vnext_rt_apply(1.0);
+        return;
+    }
+    const int64_t wall = host_now - vnext_rt_window_host_ns;
+    if (!vnext_rt_window_host_ns || wall > VNEXT_RT_STALE_NS || schedule < vnext_rt_window_schedule_ns ||
+        core < vnext_rt_window_core_ns) {
+        qatomic_xchg(&vnext_rt_window_exec_ns, 0);
+        vnext_rt_open_window(host_now, schedule, core);
+        return;
+    }
+    if (wall < VNEXT_RT_WINDOW_NS) return;
+    const double ds = (double)(schedule - vnext_rt_window_schedule_ns);
+    const double dv = (double)(core - vnext_rt_window_core_ns);
+    const double exec = (double)MIN(qatomic_xchg(&vnext_rt_window_exec_ns, 0), wall);
+    const double instructions = (double)(icount_get_raw() - vnext_rt_window_icount);
+    const double lag = schedule > core ? (double)(schedule - core) : 0.0;
+    vnext_rt_open_window(host_now, schedule, core);
+    vnext_rt_windows++;
+    if (ds <= 0) return;
+    /* Host time the window's instructions took, at most its execution time: the part a stretch
+     * shrinks. The peak follows the fastest straight code seen (a window mostly executing). */
+    if (exec >= 0.05 * (double)wall && instructions > 0) {
+        const double ips = instructions * 1e9 / exec;
+        vnext_rt_peak_ips = ips > vnext_rt_peak_ips ? ips : MAX(20e6, vnext_rt_peak_ips * 0.995);
+    }
+    const double insn = MIN(exec, instructions * 1e9 / vnext_rt_peak_ips);
+    double dilation = vnext_rt_dilation;
+    if (lag > VNEXT_RT_LATE_NS) {
+        /* Late: the window should have advanced the schedule plus a share of the lag. */
+        const double want = ds + MIN(lag * (double)wall / VNEXT_RT_CATCHUP_NS, 0.25 * ds);
+        if (dv < want) {
+            if (insn >= 0.2 * (double)wall) {
+                /* To first order only the instructions' time shrinks with the stretch: the window
+                 * would have needed wall * dv / want of host time, all but `insn` of it unchanged. */
+                const double budget = (double)wall * dv / want - ((double)wall - insn);
+                double step = budget > 0 ? insn / budget : VNEXT_RT_MAX_STEP / 2;
+                if (step > VNEXT_RT_MAX_STEP) step = VNEXT_RT_MAX_STEP;
+                if (step > 1.0) dilation *= step;
+            } else {
+                dilation *= 0.9; /* guest instructions are not what holds the simulation back */
+            }
+        }
+    } else {
+        /* On schedule: give exact instruction timing back -- at once when guest code barely ran,
+         * probing gently while it is busy. */
+        dilation *= insn < 0.1 * (double)wall ? 0.5 : 0.97;
+    }
+    const double before = vnext_rt_dilation;
+    vnext_rt_apply(dilation);
+    if (vnext_lockstep_trace > 0) {
+        static uint64_t last_tbs;
+        const int64_t slices = qatomic_xchg(&vnext_rt_trace_slices, 0);
+        const uint64_t tbs = lasec_tcg_tb_gen_count(false, NULL);
+        if (vnext_rt_dilation > before * 1.1 || vnext_rt_dilation < before / 1.1 || vnext_rt_windows % 100 == 0)
+            fprintf(stderr, "[RT] d=%.1f x=%.2f i=%.2f mips=%.1f/%.0f sl=%" PRId64 " tb=%" PRIu64
+                    " pc=%08" PRIx64 ",%08" PRIx64 " lag=%.0f p=%.2f g=%" PRIu64 "\n",
+                    vnext_rt_dilation, exec / (double)wall, insn / (double)wall,
+                    exec > 0 ? instructions * 1000.0 / exec : 0.0, vnext_rt_peak_ips / 1e6, slices,
+                    tbs - last_tbs,
+                    vnext_cpus[0] ? (uint64_t)CPU_GET_CLASS(vnext_cpus[0])->get_pc(vnext_cpus[0]) : 0,
+                    vnext_cpus[1] ? (uint64_t)CPU_GET_CLASS(vnext_cpus[1])->get_pc(vnext_cpus[1]) : 0,
+                    lag / 1000.0, dv / ds, core / 1000000);
+        last_tbs = tbs;
+    }
+}
+
 static void vnext_lockstep_try_release(void) {
     VnextControl *c = vnext_control;
     if (!vnext_lockstep || !qatomic_read(&vnext_lockstep_holding)) return;
@@ -803,6 +927,7 @@ static void vnext_lockstep_try_release(void) {
     if (qatomic_read(&c->coreTimeNs) < vnext_lockstep_target_ns) return;
     const uint64_t horizon = qatomic_read(&c->coreHorizonNs);
     const uint64_t input_horizon = qatomic_read(&c->coreInputHorizonNs);
+    vnext_rt_step(get_clock(), qatomic_read(&c->coreRealtimeScheduleNs), qatomic_read(&c->coreTimeNs));
     /* Everything the Core produced up to the instant was published before core_sync_seq: deliver
      * it now, with the clock still frozen at the instant. */
     vnext_check_responses();
@@ -910,8 +1035,12 @@ static void vnext_resume(void *opaque) {
             vnext_vm_started = true;
             vnext_lockstep = vnext_control->minor >= 2 && qatomic_load_acquire(&vnext_control->lockstep) &&
                              icount_enabled();
+            vnext_rt = vnext_lockstep && qatomic_load_acquire(&vnext_control->lockstepRealtime);
             if (vnext_lockstep) {
-                fprintf(stderr, "[LasecSimul] lockstep=exact (icount clock held at every Core sync)\n");
+                qatomic_set(&vnext_control->artifactCpuDilationQ16, 65536u);
+                fprintf(stderr, vnext_rt ? "[LasecSimul] lockstep=realtime (icount clock held at every Core sync, "
+                                           "instruction time stretched only to keep real time)\n"
+                                         : "[LasecSimul] lockstep=exact (icount clock held at every Core sync)\n");
                 vnext_lockstep_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vnext_lockstep_horizon_cb, NULL);
                 vnext_lockstep_request(0); /* no horizon yet: start held at t=0 */
             }
@@ -1154,4 +1283,5 @@ int vnext_b_main(int argc, char **argv) {
 int vnext_b_main(int argc, char **argv) { (void)argc; (void)argv; return 1; }
 bool vnext_b_lockstep_hold(void) { return false; }
 void vnext_b_lockstep_input_barrier(void) {}
+void vnext_b_lockstep_account_exec(int64_t host_ns) { (void)host_ns; }
 #endif

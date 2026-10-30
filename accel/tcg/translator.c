@@ -144,6 +144,15 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
 
+    /* LasecSimul: an instruction known to do I/O (tb_io_insn_pc()) runs alone in its TB with I/O
+     * allowed, and a TB that reaches one ends right before it. Every mode: can_do_io starts false in
+     * every TB (gen_tb_start), so io_readx/io_writex recompile with or without icount. */
+    const bool split_io = !(cflags & CF_LAST_IO);
+    const bool io_first = split_io && tb_io_insn_pc(pc);
+    if (io_first) {
+        db->max_insns = 1;
+    }
+
     /* Start translating.  */
     icount_start_insn = gen_tb_start(db, cflags);
     ops->tb_start(db, cpu);
@@ -170,7 +179,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
            update db->pc_next and db->is_jmp to indicate what should be
            done next -- either exiting this loop or locate the start of
            the next instruction.  */
-        if (db->num_insns == db->max_insns && (cflags & CF_LAST_IO)) {
+        if ((db->num_insns == db->max_insns && (cflags & CF_LAST_IO)) || io_first) {
             /* Accept I/O on the last instruction.  */
             set_can_do_io(db, true);
         }
@@ -196,7 +205,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
         /* Stop translation if the output buffer is full,
            or we have executed all of the allowed instructions.  */
-        if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
+        if (tcg_op_buf_full() || db->num_insns >= db->max_insns ||
+            (split_io && tb_io_insn_pc(db->pc_next))) {
             db->is_jmp = DISAS_TOO_MANY;
             break;
         }

@@ -36,6 +36,7 @@
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-rr.h"
 #include "tcg-accel-ops-icount.h"
+#include "../../softmmu/vnext_b.h"
 
 /* Kick all RR vCPUs */
 void rr_kick_vcpu_thread(CPUState *unused)
@@ -261,7 +262,9 @@ static void *rr_cpu_thread_fn(void *arg)
                 if (icount_enabled()) {
                     icount_prepare_for_run(cpu, cpu_budget);
                 }
+                const int64_t exec_start_ns = get_clock();
                 r = tcg_cpus_exec(cpu);
+                vnext_b_lockstep_account_exec(get_clock() - exec_start_ns);
                 if (icount_enabled()) {
                     icount_process_data(cpu);
                 }

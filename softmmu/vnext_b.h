@@ -34,6 +34,11 @@ bool vnext_b_lockstep_hold(void);
 /* Called by the GPIO model right before it reads GPIO_IN/GPIO_IN1 for a guest load. May not
  * return: syncs with the Core and replays the load (cpu_loop_exit_restore). */
 void vnext_b_lockstep_input_barrier(void);
+/* Real-time lockstep: host time a vCPU just spent executing guest code (the RR TCG loop, around
+ * each tcg_cpus_exec()). Only that time shrinks when instructions cost more virtual time. */
+void vnext_b_lockstep_account_exec(int64_t host_ns);
+/* accel/tcg/translate-all.c diagnostics: TBs generated (one_shot: from outside RAM, uncached). */
+uint64_t lasec_tcg_tb_gen_count(bool one_shot, uint64_t *last_one_shot_pc);
 VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value);
 uint64_t vnext_b_gpio_read(uint64_t address);
 uint64_t vnext_b_register_read(uint64_t address);

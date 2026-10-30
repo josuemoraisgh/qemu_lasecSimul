@@ -283,6 +283,19 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     return tcg_gen_code(tcg_ctx, tb, pc);
 }
 
+/* LasecSimul diagnostics (LASECSIMUL_LOCKSTEP_TRACE): TBs generated, of which one-shot (code
+ * fetched from outside RAM, translated one instruction at a time and never cached). */
+static uint64_t lasec_tb_gen_count[2];
+static vaddr lasec_tb_one_shot_pc;
+
+uint64_t lasec_tcg_tb_gen_count(bool one_shot, uint64_t *last_one_shot_pc)
+{
+    if (last_one_shot_pc) {
+        *last_one_shot_pc = qatomic_read(&lasec_tb_one_shot_pc);
+    }
+    return qatomic_read(&lasec_tb_gen_count[one_shot ? 1 : 0]);
+}
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               vaddr pc, uint64_t cs_base,
@@ -301,9 +314,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
 
     phys_pc = get_page_addr_code_hostp(env, pc, &host_pc);
 
+    qatomic_inc(&lasec_tb_gen_count[0]);
     if (phys_pc == -1) {
         /* Generate a one-shot TB with 1 insn in it */
         cflags = (cflags & ~CF_COUNT_MASK) | CF_LAST_IO | 1;
+        qatomic_inc(&lasec_tb_gen_count[1]);
+        qatomic_set(&lasec_tb_one_shot_pc, pc);
     }
 
     max_insns = cflags & CF_COUNT_MASK;
@@ -601,6 +617,59 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
  *
  * Called by softmmu_template.h, with iothread mutex not held.
  */
+/*
+ * LasecSimul: an I/O access is only allowed as the last instruction of a TB (can_do_io starts false
+ * in every TB, with or without icount). One in the middle makes cpu_io_recompile() leave the TB (a
+ * longjmp -- stack unwinding on Windows) and run that instruction alone -- every time it executes,
+ * so a busy-wait polling a peripheral register (UART FIFO, SPI done bit, I2C status) ran at a few
+ * million instructions per second. The PCs of instructions that did it are remembered here: the
+ * translator then ends a TB right before them and gives each its own one-instruction TB with I/O
+ * allowed (translator_loop()), and later iterations stay on cached, chained TBs. With MTTCG several
+ * vCPU threads use it: every slot access is atomic, and two inserts racing for one slot only lose an
+ * entry, noted again on its next recompile. A stale or colliding entry only splits a TB needlessly;
+ * a full table falls back to the stock path.
+ */
+#define TB_IO_PC_SLOTS 8192u /* power of two */
+#define TB_IO_PC_PROBES 16u
+static vaddr tb_io_pcs[TB_IO_PC_SLOTS]; /* pc + 1; 0 = free */
+
+static unsigned tb_io_pc_slot(vaddr pc)
+{
+    return (unsigned)(((uint64_t)pc * UINT64_C(0x9E3779B97F4A7C15)) >> 51) & (TB_IO_PC_SLOTS - 1);
+}
+
+bool tb_io_insn_pc(vaddr pc)
+{
+    unsigned slot = tb_io_pc_slot(pc);
+    for (unsigned i = 0; i < TB_IO_PC_PROBES; ++i, slot = (slot + 1) & (TB_IO_PC_SLOTS - 1)) {
+        const vaddr entry = qatomic_read(&tb_io_pcs[slot]);
+        if (entry == pc + 1) {
+            return true;
+        }
+        if (!entry) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Remembers `pc`; false when the table has no room for it. */
+static bool tb_io_insn_pc_note(vaddr pc)
+{
+    unsigned slot = tb_io_pc_slot(pc);
+    for (unsigned i = 0; i < TB_IO_PC_PROBES; ++i, slot = (slot + 1) & (TB_IO_PC_SLOTS - 1)) {
+        const vaddr entry = qatomic_read(&tb_io_pcs[slot]);
+        if (entry == pc + 1) {
+            return true;
+        }
+        if (!entry) {
+            qatomic_set(&tb_io_pcs[slot], pc + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 {
     TranslationBlock *tb;
@@ -625,6 +694,11 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
         cc->tcg_ops->io_recompile_replay_branch(cpu, tb)) {
         cpu_neg(cpu)->icount_decr.u16.low++;
         n = 2;
+    }
+
+    /* LasecSimul: see tb_io_insn_pc(). Retranslated, this TB ends before the I/O instruction. */
+    if (n == 1 && !(tb_cflags(tb) & CF_LAST_IO) && cc->get_pc && tb_io_insn_pc_note(cc->get_pc(cpu))) {
+        tb_phys_invalidate(tb, -1);
     }
 
     /*
