@@ -40,9 +40,13 @@ void esp32_i2c_vnext_complete(uint32_t bus, uint32_t status, uint32_t first_nack
     if (s->burstRxLen && rx) memcpy(s->burstRxBuf, rx, s->burstRxLen);
     /* Wire time per BYTE, as the legacy mailbox reserves it (the former formula counted
      * commands: a 31-byte WRITE cost 2 bit periods instead of 279, so an SSD1306 frame
-     * ran ~2.5x faster than a real 400 kHz bus once the reply latency was removed). */
-    const uint64_t duration = s->vnextBurstNs + stretch_ns;
-    timer_mod(&s->event_timer, getQemu_ns() + duration);
+     * ran ~2.5x faster than a real 400 kHz bus once the reply latency was removed).
+     * Counted from the submission: the guest clock keeps running while the vCPU waits for the
+     * reply, so when the Core executed the transfer on the electrical bus that wait already IS
+     * the wire time -- adding the full duration again after the reply doubled it. */
+    const uint64_t deadline = s->vnextBurstSubmitNs + s->vnextBurstNs + stretch_ns;
+    const uint64_t now = getQemu_ns();
+    timer_mod(&s->event_timer, deadline > now ? deadline : now);
 }
 
 
@@ -91,7 +95,16 @@ typedef struct Esp32I2cBurstPlan {
     uint32_t readCmdCount;
     uint32_t rxBytes;
     bool stop;
+    bool lastReadNack;   /* ACK_VAL of the last READ command */
 } Esp32I2cBurstPlan;
+
+/* vNext-B BATCH flags (byte 13 of the event payload): bit0 START, bit1 logical end of the
+ * transaction (STOP *or* END -- the boundary device models commit on), bit2 READ. Bits 3 and 4 tell
+ * the Core the exact bus sequence for when it runs the transfer on the electrical bus: the list
+ * really ends in a STOP opcode (END keeps the bus held with SCL low, no STOP on the wire), and the
+ * master NACKs the last byte it reads (ACK_VAL of the last READ). */
+#define VNEXT_I2C_WIRE_STOP      8u
+#define VNEXT_I2C_LAST_READ_NACK 16u
 
 static bool esp32_i2c_plan_burst(Esp32I2CState *s, Esp32I2cBurstPlan *plan)
 {
@@ -120,6 +133,7 @@ static bool esp32_i2c_plan_burst(Esp32I2CState *s, Esp32I2cBurstPlan *plan)
         if (plan->rxBytes + byteNum > ESP32_I2C_FIFO_LENGTH) return false;
         plan->rxBytes += byteNum;
         plan->readCmdCount++;
+        plan->lastReadNack = FIELD_EX32(cmd, I2C_CMD, ACK_VAL);
         idx++;
     }
 
@@ -177,8 +191,11 @@ static bool esp32_i2c_try_burst(Esp32I2CState *s)
     if (vnext_b_active()) {
         s->vnextBurstNs = s->period_ns + (uint64_t)(plan.txBytes + plan.rxBytes) * (9 * s->period_ns) +
                           (plan.stop ? s->period_ns : 0);
+        s->vnextBurstSubmitNs = getQemu_ns();
         if (!vnext_b_i2c_submit(s->busIndex, 1u | (plan.rxBytes ? 4u : 0u) |
-                                (logicalStop ? 2u : 0u), s->period_ns, txbuf,
+                                (logicalStop ? 2u : 0u) | (plan.stop ? VNEXT_I2C_WIRE_STOP : 0u) |
+                                (plan.rxBytes && plan.lastReadNack ? VNEXT_I2C_LAST_READ_NACK : 0u),
+                                s->period_ns, txbuf,
                                 plan.txBytes, plan.rxBytes)) return false;
         s->burstAddressByte = txbuf[0];
         /* A write-only address probe is complete in this command list; it is
@@ -253,7 +270,11 @@ static bool esp32_i2c_try_read_burst(Esp32I2CState *s)
                       (uint8_t)(s->burstAddressByte | 1u);
     if (!(address & 1u) || !vnext_b_active()) return false;
     s->vnextBurstNs = s->period_ns + (uint64_t)(1u + rxBytes) * (9 * s->period_ns) + s->period_ns;
-    if (!vnext_b_i2c_submit(s->busIndex, 1u | 2u | 4u, s->period_ns,
+    s->vnextBurstSubmitNs = getQemu_ns();
+    const uint32_t wireFlags =
+        (nextOpcode == I2C_OPCODE_STOP ? VNEXT_I2C_WIRE_STOP : 0u) |
+        (FIELD_EX32(s->cmd_reg[s->lastCMD], I2C_CMD, ACK_VAL) ? VNEXT_I2C_LAST_READ_NACK : 0u);
+    if (!vnext_b_i2c_submit(s->busIndex, 1u | 2u | 4u | wireFlags, s->period_ns,
                             &address, 1, rxBytes)) return false;
     if (fifo8_num_used(&s->tx_fifo)) fifo8_pop(&s->tx_fifo);
     s->burstActive = true;
@@ -300,8 +321,12 @@ static bool esp32_i2c_try_continuation_burst(Esp32I2CState *s)
     if (vnext_b_active()) {
         s->vnextBurstNs = (uint64_t)(payloadBytes + plan.rxBytes) * (9 * s->period_ns) +
                           (logicalStop ? s->period_ns : 0);
+        s->vnextBurstSubmitNs = getQemu_ns();
         const bool submitted = vnext_b_i2c_submit(s->busIndex, (plan.rxBytes ? 4u : 0u) |
-                                                   (logicalStop ? 2u : 0u), s->period_ns, txbuf,
+                                                   (logicalStop ? 2u : 0u) |
+                                                   (!partial && plan.stop ? VNEXT_I2C_WIRE_STOP : 0u) |
+                                                   (plan.rxBytes && plan.lastReadNack ? VNEXT_I2C_LAST_READ_NACK : 0u),
+                                                   s->period_ns, txbuf,
                                                    payloadBytes + 1, plan.rxBytes);
         if (!submitted) return false;
         if (partial) {

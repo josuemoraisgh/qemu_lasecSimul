@@ -52,8 +52,11 @@ typedef struct Esp32I2CState {
     uint32_t burstWriteCmdCount;
     uint32_t burstReadCmdCount;
     /* vNext-B: wire time of the in-flight burst, set when it is submitted (same formula as the
-     * synchronous legacy mailbox). The completion timer fires this long after the Core reply. */
+     * synchronous legacy mailbox), and the virtual time of that submission. The transaction
+     * completes when the wire time since submission has elapsed -- or right away if the Core
+     * reply itself took longer (it ran the transaction on the electrical bus). */
     uint64_t vnextBurstNs;
+    uint64_t vnextBurstSubmitNs;
     uint8_t burstRxBuf[32];
     uint32_t burstRxLen;
 

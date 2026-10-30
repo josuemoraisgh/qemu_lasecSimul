@@ -9,6 +9,7 @@
 #include "sysemu/runstate.h"
 #include "hw/core/cpu.h"
 #include "hw/char/esp32_uart.h"
+#include "hw/gpio/esp32_gpio.h"
 #include "hw/i2c/esp32_i2c.h"
 #include "hw/timer/esp32_timg.h"
 #include "softmmu/vnext_b_classify.h"
@@ -474,8 +475,26 @@ VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value) {
     return VNEXT_PUBLISHED;
 }
 
+/* Minimum virtual-time spacing between watermarks published by input reads (see below): bounds the
+ * doorbell rate of a tight polling loop to 100k/s while keeping the Core within ~10 us of the guest. */
+#define VNEXT_INPUT_WATERMARK_MIN_NS (10LL * 1000)
+
 uint64_t vnext_b_gpio_read(uint64_t address) {
     if (!vnext_b_active() || (address != UINT64_C(0x3FF4403C) && address != UINT64_C(0x3FF44040))) return 0;
+    /* The guest is observing the pads. The Core may only advance up to the virtual time QEMU has
+     * proven elapsed (heartbeat, 1 s apart, or lane events) -- a firmware that just polls an input
+     * (pulseIn, while (digitalRead(...)), a bit-banged sensor read) produced no lane events, so the
+     * electrical world it reads froze for up to a second. Publish "QEMU is here" on input reads so
+     * the Core keeps up with the guest exactly while it watches, like the real pad. */
+    {
+        static uint64_t last_published_ns;
+        const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (now - qatomic_read(&last_published_ns) >= VNEXT_INPUT_WATERMARK_MIN_NS) {
+            qatomic_set(&last_published_ns, now);
+            qatomic_store_release(&vnext_control->artifactVirtualTimeNs, now);
+            SetEvent(vnext_artifact_event);
+        }
+    }
     VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
     uint64_t value = 0;
     memcpy(&value, s->data + (address == UINT64_C(0x3FF44040) ? sizeof(uint64_t) : 0), sizeof(value));
@@ -614,6 +633,10 @@ static void vnext_consume_c2a(void) {
             if (vnext_i2c_address(address, &bus, &status)) {
                 if (status) vnext_i2c_status[bus] = value;
                 else vnext_i2c_cmd[bus] = value;
+            } else if (address == UINT64_C(0x3FF4403C) || address == UINT64_C(0x3FF44040)) {
+                /* Pad level change pushed by the Core: edge interrupts fire now, not on the
+                 * guest's next GPIO_IN poll (the snapshot stays the synchronous read path). */
+                esp32_gpio_vnext_input(address, value);
             }
         }
         qatomic_fetch_add(&vnext_control->artifactProgress, 1);

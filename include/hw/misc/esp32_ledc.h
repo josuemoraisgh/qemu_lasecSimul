@@ -10,16 +10,18 @@
 #define ESP32_LEDC(obj) OBJECT_CHECK(Esp32LEDCState, (obj), TYPE_ESP32_LEDC)
 #define ESP32_LEDC_TIMER_CNT 8
 #define ESP32_LEDC_CHANNEL_CNT 16
+#define ESP32_LEDC_REG_COUNT ((0x190 + 4) / 4)
 
 typedef struct Esp32LEDCState {
     SysBusDevice parent_object;
     MemoryRegion iomem;
-    uint32_t conf_reg;
-    uint32_t duty_res[ESP32_LEDC_TIMER_CNT];
-    uint32_t freq[ESP32_LEDC_TIMER_CNT];
-    uint32_t timer_conf_reg[ESP32_LEDC_TIMER_CNT];
-    uint32_t channel_conf0_reg[ESP32_LEDC_CHANNEL_CNT];
-    float duty[ESP32_LEDC_CHANNEL_CNT];
+    /* Every register as the guest last wrote it, with the self-clearing bits (LSCHn PARA_UP,
+     * CHn DUTY_START, LSTIMERn PARA_UP) already cleared -- what the real peripheral reads back.
+     * The raw written value is still mirrored to the Core, which drives the pin waveform. */
+    uint32_t regs[ESP32_LEDC_REG_COUNT];
+    uint32_t duty_r[ESP32_LEDC_CHANNEL_CNT];        /* duty latched at the last DUTY_START */
+    int64_t timer_epoch_ns[ESP32_LEDC_TIMER_CNT];   /* virtual time the counter last restarted */
+    uint32_t timer_frozen[ESP32_LEDC_TIMER_CNT];    /* counter value while the timer is paused */
     LEDState led[ESP32_LEDC_CHANNEL_CNT];
     qemu_irq ledc_sync[1];
 } Esp32LEDCState;

@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "hw/misc/esp32_ledc.h"
@@ -9,55 +10,93 @@
 
 #define ESP32_LEDC_REGS_SIZE (A_LEDC_CONF_REG + 4)
 
+/* Register layout (ESP32 TRM, LED PWM chapter). Channels: HSCH0-7 at 0x000, LSCH0-7 at 0x0A0, 0x14
+ * apart -- CONF0 +0x0, HPOINT +0x4, DUTY +0x8, CONF1 +0xC, DUTY_R +0x10. Timers: HSTIMER0-3 at
+ * 0x140, LSTIMER0-3 at 0x160, 8 apart -- CONF +0x0, VALUE +0x4. */
+#define LEDC_CHANNEL_BYTES       0x14
+#define LEDC_TIMER_BASE          A_LEDC_HSTIMER0_CONF_REG
+#define LEDC_CONF0_SIG_OUT_EN    (1u << 2)
+#define LEDC_CONF0_LS_PARA_UP    (1u << 4)   /* LSCHn only, self-clearing */
+#define LEDC_CONF1_DUTY_START    (1u << 31)  /* self-clearing */
+#define LEDC_DUTY_MASK           0x1FFFFFFu  /* 21-bit integer part + 4 fractional bits */
+#define LEDC_TIMER_RES_MASK      0x1Fu
+#define LEDC_TIMER_DIV_SHIFT     5
+#define LEDC_TIMER_DIV_MASK      0x3FFFFu    /* 10.8 fixed point */
+#define LEDC_TIMER_PAUSE         (1u << 23)
+#define LEDC_TIMER_RST           (1u << 24)
+#define LEDC_TIMER_TICK_SEL      (1u << 25)
+#define LEDC_LSTIMER_PARA_UP     (1u << 26)  /* LSTIMERn only, self-clearing */
+#define LEDC_CONF_APB_CLK_SEL    (1u << 0)
+
+static bool ledc_is_channel_reg(hwaddr addr, int *channel, hwaddr *offset)
+{
+    if (addr >= LEDC_TIMER_BASE) return false;
+    *channel = addr / LEDC_CHANNEL_BYTES;
+    *offset = addr % LEDC_CHANNEL_BYTES;
+    return true;
+}
+
+static bool ledc_is_timer_reg(hwaddr addr, int *timer, hwaddr *offset)
+{
+    if (addr < LEDC_TIMER_BASE || addr >= A_LEDC_INT_RAW_REG) return false;
+    *timer = (addr - LEDC_TIMER_BASE) / 8;
+    *offset = (addr - LEDC_TIMER_BASE) % 8;
+    return true;
+}
+
+static uint32_t ledc_timer_conf(Esp32LEDCState *s, int timer)
+{
+    return s->regs[(LEDC_TIMER_BASE >> 2) + timer * 2];
+}
+
+/* Counter clock: REF_TICK (1 MHz) unless TICK_SEL; with TICK_SEL a high-speed timer counts APB_CLK
+ * (80 MHz) and a low-speed timer counts SLOW_CLK, which is APB_CLK only when LEDC_CONF.APB_CLK_SEL
+ * is set and the 8 MHz RC_FAST clock otherwise. */
+static uint64_t ledc_timer_src_hz(Esp32LEDCState *s, int timer)
+{
+    const uint32_t conf = ledc_timer_conf(s, timer);
+    if (!(conf & LEDC_TIMER_TICK_SEL)) return 1000000;
+    if (timer < 4) return 80000000;
+    return (s->regs[A_LEDC_CONF_REG >> 2] & LEDC_CONF_APB_CLK_SEL) ? 80000000 : 8000000;
+}
+
+static uint32_t ledc_timer_running_value(Esp32LEDCState *s, int timer)
+{
+    const uint32_t conf = ledc_timer_conf(s, timer);
+    const uint32_t res = conf & LEDC_TIMER_RES_MASK;
+    const uint32_t div = (conf >> LEDC_TIMER_DIV_SHIFT) & LEDC_TIMER_DIV_MASK;
+    if (!res || !div || (conf & LEDC_TIMER_RST)) return 0;
+    const int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->timer_epoch_ns[timer];
+    if (elapsed <= 0) return 0;
+    /* ticks = elapsed * f_src / (div / 256) -- 128-bit to stay exact for long uptimes */
+    const __uint128_t ticks = (__uint128_t)elapsed * ledc_timer_src_hz(s, timer) * 256u /
+                              ((__uint128_t)div * 1000000000u);
+    return (uint32_t)(ticks & ((1u << res) - 1u));
+}
+
+static uint32_t ledc_timer_value(Esp32LEDCState *s, int timer)
+{
+    if (ledc_timer_conf(s, timer) & LEDC_TIMER_PAUSE) return s->timer_frozen[timer];
+    return ledc_timer_running_value(s, timer);
+}
+
 static uint64_t esp32_ledc_read(void *opaque, hwaddr addr, unsigned int size)
 {
     Esp32LEDCState *s = ESP32_LEDC(opaque);
-    uint64_t r = 0;
-    switch (addr) {
-    case A_LEDC_HSTIMER0_CONF_REG ... A_LEDC_LSTIMER3_CONF_REG:
-        r = s->timer_conf_reg[(addr - A_LEDC_HSTIMER0_CONF_REG) / 0x8];
-        break;
-
-    case A_LEDC_HSCH0_CONF0_REG:
-    case A_LEDC_HSCH1_CONF0_REG:
-    case A_LEDC_HSCH2_CONF0_REG:
-    case A_LEDC_HSCH3_CONF0_REG:
-    case A_LEDC_HSCH4_CONF0_REG:
-    case A_LEDC_HSCH5_CONF0_REG:
-    case A_LEDC_HSCH6_CONF0_REG:
-    case A_LEDC_HSCH7_CONF0_REG:
-    case A_LEDC_LSCH0_CONF0_REG:
-    case A_LEDC_LSCH1_CONF0_REG:
-    case A_LEDC_LSCH2_CONF0_REG:
-    case A_LEDC_LSCH3_CONF0_REG:
-    case A_LEDC_LSCH4_CONF0_REG:
-    case A_LEDC_LSCH5_CONF0_REG:
-    case A_LEDC_LSCH6_CONF0_REG:
-    case A_LEDC_LSCH7_CONF0_REG:
-        r = s->channel_conf0_reg[(addr - A_LEDC_HSCH0_CONF0_REG) / 0x14];
-        break;
+    int index;
+    hwaddr offset;
+    if (addr >= ESP32_LEDC_REGS_SIZE) return 0;
+    if (ledc_is_channel_reg(addr, &index, &offset) && offset == 0x10) {
+        return s->duty_r[index];                              /* CHn_DUTY_R */
     }
-    return r;
-}
-
-static uint32_t esp32_ledc_get_percent(Esp32LEDCState *s, uint32_t value, int  channel)
-{
-    uint32_t duty_val =  (value >> 4) & ((1 << 20) - 1);
-    uint32_t duty_res = 0;
-    if (channel < 8) {
-        /* get duty res for the high speed channel from high speed timer */
-        duty_res = s->duty_res[(s->channel_conf0_reg[channel] & ((1 << 2) - 1))];
-    } else {
-        /* get duty res for the low speed channel from low speed timer */
-        duty_res = s->duty_res[((s->channel_conf0_reg[channel]) & ((1 << 2) - 1)) + 4];
+    if (ledc_is_timer_reg(addr, &index, &offset) && offset == 0x4) {
+        return ledc_timer_value(s, index);                    /* TIMERn_VALUE */
     }
-    if(duty_res){
-        s->duty[channel] = (100.0 * (value & ((1 << 24) - 1))) / (16.0 * ((2 << (duty_res - 1)) - 1));
+    if (addr == A_LEDC_INT_ST_REG) {
+        return s->regs[A_LEDC_INT_RAW_REG >> 2] & s->regs[A_LEDC_INT_ENA_REG >> 2];
     }
-    else{
-        s->duty[channel] = 0;
-    }
-    return duty_res ? (100 * duty_val / ((2 << (duty_res - 1)) - 1)) : 0;
+    if (addr == A_LEDC_INT_CLR_REG) return 0;                 /* write-only */
+    return s->regs[addr >> 2];
 }
 
 static void esp32_ledc_write(void *opaque, hwaddr addr,
@@ -70,91 +109,59 @@ static void esp32_ledc_write(void *opaque, hwaddr addr,
                (unsigned long long)addr, (unsigned long long)value);
         fflush(stdout);
     }
+    if (addr >= ESP32_LEDC_REGS_SIZE) return;
 
-    switch (addr) {
-    case A_LEDC_CONF_REG:
-        s->conf_reg = value;
-        break;
-        
-    case A_LEDC_HSTIMER0_CONF_REG ... A_LEDC_LSTIMER3_CONF_REG:{
-        int chn = (addr - A_LEDC_HSTIMER0_CONF_REG) / 0x8;
-        s->timer_conf_reg[chn] = value;
-        /* get duty resolution from timer config */
-        int duty_res = s->timer_conf_reg[chn] & ((1 << 5) - 1);
-        if (duty_res != 0) {
-            s->duty_res[chn] = duty_res;
-
-            int div = (s->timer_conf_reg[chn]  & 0x007FFFE0) >> 5;
-            int freq = 0; 
-            if(chn < 8){//HSTimer
-                if(s->timer_conf_reg[chn]  & 0x02000000){//LEDC_TICK_SEL_HSTIMER
-                    freq = 80000000L; //APB_CLK
-                }else{
-                    freq = 1000000L; //REF_TICK
-                }
-            }else{ //LSTimer
-                if(s->timer_conf_reg[chn]  & 0x02000000){//LEDC_TICK_SEL_LSTIMER
-                    if(s->conf_reg & 0x00000001){ //LEDC_APB_CLK_SEL 
-                        freq = 80000000L; //APB_CLK
-                    }else{
-                        freq = 8000000L; //RC_FAST_CLK
-                    }
-                }else{
-                    freq = 1000000L; //REF_TICK
-                }
+    uint32_t stored = (uint32_t)value;
+    int index;
+    hwaddr offset;
+    if (ledc_is_channel_reg(addr, &index, &offset)) {
+        switch (offset) {
+        case 0x0:                                             /* CHn_CONF0 */
+            if (index >= 8) stored &= ~LEDC_CONF0_LS_PARA_UP;
+            break;
+        case 0x8:                                             /* CHn_DUTY */
+            stored &= LEDC_DUTY_MASK;
+            break;
+        case 0xC:                                             /* CHn_CONF1 */
+            if (stored & LEDC_CONF1_DUTY_START) {
+                s->duty_r[index] = s->regs[(addr - 0xC + 0x8) >> 2] & LEDC_DUTY_MASK;
             }
-            
-            s->freq[chn] = freq / ((div / 256.0) * (1 << duty_res));
+            stored &= ~LEDC_CONF1_DUTY_START;
+            break;
+        case 0x10:                                            /* CHn_DUTY_R is read-only */
+            return;
         }
-        
-        }break;
-
-    case A_LEDC_HSCH0_CONF0_REG:
-    case A_LEDC_HSCH1_CONF0_REG:
-    case A_LEDC_HSCH2_CONF0_REG:
-    case A_LEDC_HSCH3_CONF0_REG:
-    case A_LEDC_HSCH4_CONF0_REG:
-    case A_LEDC_HSCH5_CONF0_REG:
-    case A_LEDC_HSCH6_CONF0_REG:
-    case A_LEDC_HSCH7_CONF0_REG:
-    case A_LEDC_LSCH0_CONF0_REG:
-    case A_LEDC_LSCH1_CONF0_REG:
-    case A_LEDC_LSCH2_CONF0_REG:
-    case A_LEDC_LSCH3_CONF0_REG:
-    case A_LEDC_LSCH4_CONF0_REG:
-    case A_LEDC_LSCH5_CONF0_REG:
-    case A_LEDC_LSCH6_CONF0_REG:
-    case A_LEDC_LSCH7_CONF0_REG:
-        s->channel_conf0_reg[(addr - A_LEDC_HSCH0_CONF0_REG) / 0x14] = value;
-        break;
-
-    case A_LEDC_HSCH0_DUTY_REG:
-    case A_LEDC_HSCH1_DUTY_REG:
-    case A_LEDC_HSCH2_DUTY_REG:
-    case A_LEDC_HSCH3_DUTY_REG:
-    case A_LEDC_HSCH4_DUTY_REG:
-    case A_LEDC_HSCH5_DUTY_REG:
-    case A_LEDC_HSCH6_DUTY_REG:
-    case A_LEDC_HSCH7_DUTY_REG:
-    case A_LEDC_LSCH0_DUTY_REG:
-    case A_LEDC_LSCH1_DUTY_REG:
-    case A_LEDC_LSCH2_DUTY_REG:
-    case A_LEDC_LSCH3_DUTY_REG:
-    case A_LEDC_LSCH4_DUTY_REG:
-    case A_LEDC_LSCH5_DUTY_REG:
-    case A_LEDC_LSCH6_DUTY_REG:
-    case A_LEDC_LSCH7_DUTY_REG:{
-        int ledn = (addr - A_LEDC_HSCH0_DUTY_REG) / 0x14;
-        uint32_t intensity = esp32_ledc_get_percent( s, value, ledn );
-        //printf( "Qemu: Led %i %i\n", ledn, intensity ); fflush( stdout );
-        //led_set_intensity( &s->led[ledn], intensity );
-        //qemu_set_irq( s->ledc_sync[0], (0x5000 | (ledn << 8) | intensity));
-        /* O adaptador externo precisa do DUTY_REG bruto para reconstruir a forma de onda no pino.
-         * `intensity` continua calculado para o estado interno/LED legado, mas nao substitui mais o
-         * valor MMIO publicado na arena. */
-        (void)intensity;
-        }break;
+        s->regs[addr >> 2] = stored;
+    } else if (ledc_is_timer_reg(addr, &index, &offset)) {
+        if (offset == 0x4) return;                            /* TIMERn_VALUE is read-only */
+        const uint32_t old = ledc_timer_conf(s, index);
+        if (index >= 4) stored &= ~LEDC_LSTIMER_PARA_UP;
+        const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if ((stored & LEDC_TIMER_PAUSE) && !(old & LEDC_TIMER_PAUSE)) {
+            s->timer_frozen[index] = ledc_timer_running_value(s, index);
+        }
+        if ((old & LEDC_TIMER_RST) && !(stored & LEDC_TIMER_RST)) {
+            s->timer_epoch_ns[index] = now;                   /* counter restarts from 0 */
+        }
+        s->regs[addr >> 2] = stored;
+        if (!(stored & LEDC_TIMER_PAUSE) && (old & LEDC_TIMER_PAUSE)) {
+            /* resume from the frozen count: move the epoch so the running value continues */
+            const uint32_t div = (stored >> LEDC_TIMER_DIV_SHIFT) & LEDC_TIMER_DIV_MASK;
+            const uint64_t hz = ledc_timer_src_hz(s, index);
+            if (div && hz) {
+                s->timer_epoch_ns[index] = now - (int64_t)((__uint128_t)s->timer_frozen[index] * div *
+                                                           1000000000u / ((__uint128_t)hz * 256u));
+            }
+        }
+    } else if (addr == A_LEDC_INT_CLR_REG) {
+        s->regs[A_LEDC_INT_RAW_REG >> 2] &= ~stored;
+    } else if (addr == A_LEDC_INT_RAW_REG || addr == A_LEDC_INT_ST_REG) {
+        /* read-only status */
+    } else {
+        s->regs[addr >> 2] = stored;                          /* INT_ENA, LEDC_CONF */
     }
+    /* The Core-side adapter rebuilds the pin waveform from the raw write, self-clearing update
+     * bits included (they tell it when a new duty/configuration takes effect). */
     writeReg( s->iomem.addr+addr, value );
 }
 

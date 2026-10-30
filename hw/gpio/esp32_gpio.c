@@ -36,66 +36,97 @@ static bool esp32_gpio_trace_enabled(void)
     return enabled;
 }
 
-static void inputChanged( Esp32GpioState *gpioS, int pin, int val )
+/* GPIO_PINn_REG fields (ESP32 TRM, "GPIO_PINn_REG"): INT_TYPE in bits 9:7, INT_ENA in bits 17:13
+ * -- bit 13 APP CPU interrupt, 14 APP CPU NMI, 15 PRO CPU interrupt, 16 PRO CPU NMI. */
+#define GPIO_PIN_INT_TYPE(v)   (((v) >> 7) & 7)
+#define GPIO_PIN_INT_APP       (1u << 13)
+#define GPIO_PIN_INT_APP_NMI   (1u << 14)
+#define GPIO_PIN_INT_PRO       (1u << 15)
+#define GPIO_PIN_INT_PRO_NMI   (1u << 16)
+enum { GPIO_INT_DISABLED, GPIO_INT_POSEDGE, GPIO_INT_NEGEDGE, GPIO_INT_ANYEDGE,
+       GPIO_INT_LOW_LEVEL, GPIO_INT_HIGH_LEVEL };
+
+static Esp32GpioState *vnext_gpio_instance;
+
+static bool gpio_pin_level( Esp32GpioState *gpioS, int pin )
 {
-    int n1 = pin;
-    int i = 0;
-    if( pin >= 32 ) { n1 -= 32; i = 1; }
-    uint32_t pinMask = 1 << n1;
+    return (gpioS->gpio_in[pin >= 32] >> (pin & 31)) & 1u;
+}
 
-    uint32_t* pcpuInt = &gpioS->gpio_pcpu_int[i];
-    uint32_t* acpuInt = &gpioS->gpio_acpu_int[i];
-    uint32_t* gpioIn  = &gpioS->gpio_in[i];
-
-    int oldval = *gpioIn & pinMask;
-    *gpioIn &= ~pinMask;
-    *gpioIn |= val;
-
-    uint32_t gpioPin = gpioS->gpio_pin[pin];
-    int int_type = (gpioPin >> 7) & 7;
-
-    bool irq = 0;
-    switch( int_type )
-    {
-    case 1: irq = (val >  oldval); break; //rising edge trigger
-    case 2: irq = (val <  oldval); break; //falling edge trigger
-    case 3: irq = (val != oldval); break; //any edge trigger
-    case 4: irq = (val == 0);      break; //low level trigger
-    case 5: irq = (val == 1);      break; //high level trigger
+/* Recomputes the per-CPU interrupt status words and the interrupt line from GPIO_STATUS, the same
+ * way the hardware does: a level-triggered pin keeps (re-asserts) its STATUS bit for as long as the
+ * level is present -- clearing it while the level holds sets it again -- and *_INT is STATUS masked
+ * by each pin's enable bits. The line is the OR of everything pending, so clearing one pin never
+ * drops another pin's pending interrupt. */
+static void esp32_gpio_update_irq( Esp32GpioState *gpioS )
+{
+    bool pending = false;
+    for( int n = 0; n < 2; ++n ){
+        const int start = n ? 32 : 0;
+        const int end   = n ? 40 : 32;
+        uint32_t pro = 0, app = 0, proNmi = 0, appNmi = 0;
+        for( int pin = start; pin < end; ++pin ){
+            const uint32_t bit  = 1u << (pin - start);
+            const uint32_t conf = gpioS->gpio_pin[pin];
+            const int type = GPIO_PIN_INT_TYPE( conf );
+            const bool level = gpio_pin_level( gpioS, pin );
+            if( (type == GPIO_INT_LOW_LEVEL && !level) || (type == GPIO_INT_HIGH_LEVEL && level) )
+                gpioS->gpio_status[n] |= bit;
+            if( !(gpioS->gpio_status[n] & bit) ) continue;
+            if( conf & GPIO_PIN_INT_PRO     ) pro    |= bit;
+            if( conf & GPIO_PIN_INT_APP     ) app    |= bit;
+            if( conf & GPIO_PIN_INT_PRO_NMI ) proNmi |= bit;
+            if( conf & GPIO_PIN_INT_APP_NMI ) appNmi |= bit;
+        }
+        gpioS->gpio_pcpu_int[n]     = pro;
+        gpioS->gpio_acpu_int[n]     = app;
+        gpioS->gpio_pcpu_nmi_int[n] = proNmi;
+        gpioS->gpio_acpu_nmi_int[n] = appNmi;
+        pending |= (pro | app) != 0;
     }
-    if( !irq ) return;                    // RETURN, no irq
+    qemu_set_irq( gpioS->irq, pending );
+}
 
-    qemu_set_irq( gpioS->irq, 1);
+/* New pad levels for GPIO_IN (n=0) or GPIO_IN1 (n=1): latches edge-triggered STATUS bits on the
+ * matching edge, then lets esp32_gpio_update_irq() handle level triggers and the line. */
+static void esp32_gpio_set_input( Esp32GpioState *gpioS, int n, uint32_t newVal )
+{
+    if( n ) newVal &= 0xFFu;                     // GPIO32..39 only
+    const uint32_t changed = newVal ^ gpioS->gpio_in[n];
+    gpioS->gpio_in[n] = newVal;
+    if( !changed ) return;
 
-    if( gpioPin & (1 << 15) ) *pcpuInt |= pinMask; // pro cpu int enable // says bit 16 in the ref manual, is that wrong?
-    if( gpioPin & (1 << 13) ) *acpuInt |= pinMask; // app cpu int enable
+    const int start = n ? 32 : 0;
+    const int end   = n ? 40 : 32;
+    for( int pin = start; pin < end; ++pin ){
+        const uint32_t bit = 1u << (pin - start);
+        if( !(changed & bit) ) continue;
+        const bool rising = (newVal & bit) != 0;
+        const int type = GPIO_PIN_INT_TYPE( gpioS->gpio_pin[pin] );
+        if( (type == GPIO_INT_POSEDGE && rising) || (type == GPIO_INT_NEGEDGE && !rising)
+            || type == GPIO_INT_ANYEDGE )
+            gpioS->gpio_status[n] |= bit;
+    }
+    esp32_gpio_update_irq( gpioS );
 }
 
 static void readInput( Esp32GpioState *gpioS, int n )
 {
-    //printf("Qemu: readInput %i\n", n); fflush( stdout );
+    esp32_gpio_set_input( gpioS, n, (uint32_t)readReg( GPIO_OFFSET + (n ? 0x40 : 0x3C) ) );
+}
 
-    uint64_t addr = n ? 0x40 : 0x3C;
+void esp32_gpio_vnext_bind( Esp32GpioState *s )
+{
+    vnext_gpio_instance = s;
+}
 
-    uint32_t newVal = readReg( GPIO_OFFSET+addr );
-    uint32_t oldVal = gpioS->gpio_in[n];
-    gpioS->gpio_in[n] = newVal;
-
-    uint32_t changedMask = newVal ^ oldVal;
-    //printf("Input      %lu\n", changedMask ); fflush( stdout );
-    if( changedMask == 0 ) return;
-
-    int start = n ? 32 : 0;
-    int end   = n ? 40 : 32;
-    for( int pin=start; pin<end; ++pin )
-    {
-        uint32_t PinMask = 1<<pin;
-        if( changedMask & PinMask )         // Pin changed
-        {
-            uint64_t state = (newVal & PinMask) >> start;
-            inputChanged( gpioS, pin, state );
-        }
-    }
+/* Called from vnext_b.c's C2A consumer (main loop, BQL held) for each GPIO_IN / GPIO_IN1 word the
+ * Core publishes when a pad changes level. */
+void esp32_gpio_vnext_input( uint64_t address, uint64_t value )
+{
+    if( !vnext_gpio_instance ) return;
+    if( address == GPIO_OFFSET + 0x3C )      esp32_gpio_set_input( vnext_gpio_instance, 0, (uint32_t)value );
+    else if( address == GPIO_OFFSET + 0x40 ) esp32_gpio_set_input( vnext_gpio_instance, 1, (uint32_t)value );
 }
 
 static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
@@ -108,7 +139,9 @@ static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
     if( addr < 0x88 ){
         switch( addr ){
         case 0x04: r = gpioS->gpio_out;         break; //GPIO_OUT_REG
+        case 0x10: r = gpioS->gpio_out1;        break; //GPIO_OUT1_REG
         case 0x20: r = gpioS->gpio_enable;      break; //GPIO_ENABLE_REG
+        case 0x2C: r = gpioS->gpio_enable1;     break; //GPIO_ENABLE1_REG
         case 0x38: r = gpioS->strap_mode;       break; //A_GPIO_STRAP:
         case 0x3C:                                     //GPIO_IN_REG
             readInput( gpioS, 0 );   // Read pins
@@ -120,10 +153,14 @@ static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
             break;
         case 0x44: r = gpioS->gpio_status[0];   break; //GPIO_STATUS_REG
         case 0x50: r = gpioS->gpio_status[1];   break; //gpio_status[1]_REG
-        case 0x60: r = gpioS->gpio_acpu_int[0]; break; //GPIO_ACPU_INT_REG
-        case 0x68: r = gpioS->gpio_pcpu_int[0]; break; //GPIO_PCPU_INT_REG
-        case 0x74: r = gpioS->gpio_acpu_int[1]; break; //GPIO_ACPU_INT1_REG
-        case 0x7c: r = gpioS->gpio_pcpu_int[1]; break; //GPIO_PCPU_INT1_REG
+        case 0x60: r = gpioS->gpio_acpu_int[0];     break; //GPIO_ACPU_INT_REG
+        case 0x64: r = gpioS->gpio_acpu_nmi_int[0]; break; //GPIO_ACPU_NMI_INT_REG
+        case 0x68: r = gpioS->gpio_pcpu_int[0];     break; //GPIO_PCPU_INT_REG
+        case 0x6C: r = gpioS->gpio_pcpu_nmi_int[0]; break; //GPIO_PCPU_NMI_INT_REG
+        case 0x74: r = gpioS->gpio_acpu_int[1];     break; //GPIO_ACPU_INT1_REG
+        case 0x78: r = gpioS->gpio_acpu_nmi_int[1]; break; //GPIO_ACPU_NMI_INT1_REG
+        case 0x7C: r = gpioS->gpio_pcpu_int[1];     break; //GPIO_PCPU_INT1_REG
+        case 0x80: r = gpioS->gpio_pcpu_nmi_int[1]; break; //GPIO_PCPU_NMI_INT1_REG
         }
     }
     else if( addr < 0x130 ) r = gpioS->gpio_pin[(addr-0x88)/4];     //GPIO_PINXX_REG
@@ -133,36 +170,22 @@ static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )
     return r;
 }
 
-static void clearStatus( Esp32GpioState* gpioS, int n, uint64_t value ) // GPIO_STATUSx_W1TC_REG
+/* GPIO_STATUSx_REG / _W1TS / _W1TC writes. A level-triggered pin whose level is still active
+ * re-asserts right away in esp32_gpio_update_irq(), exactly like the real STATUS bit. */
+static void writeStatus( Esp32GpioState *gpioS, int n, uint32_t value, int op )
 {
-    int start = n ? 32 : 0;
-    int end   = n ? 40 : 32;
-
-    for( int i=start; i<end; i++ )  // GPIO interrupts
-    {
-        uint32_t mask = 1 << (i-start);
-        if( value & mask )
-        {
-            int int_type = (gpioS->gpio_pin[i] >> 7) & 7;
-            uint32_t gpioMask = gpioS->gpio_in[n] & mask;
-
-            if( (int_type == 4 && !gpioMask)
-                || (int_type == 5 &&  gpioMask) )
-                return;                        // RETURN, no clear, no irq
-            //      ????????????????????
-        }
-    }
-    gpioS->gpio_status[n]   &= ~value;
-    gpioS->gpio_pcpu_int[n] &= ~value;
-    gpioS->gpio_acpu_int[n] &= ~value;
-    qemu_set_irq( gpioS->irq, 0 );
+    const uint32_t mask = n ? 0xFFu : 0xFFFFFFFFu;
+    if( op == 0 )      gpioS->gpio_status[n]  =  value & mask;
+    else if( op > 0 )  gpioS->gpio_status[n] |=  value & mask;
+    else               gpioS->gpio_status[n] &= ~value;
+    esp32_gpio_update_irq( gpioS );
 }
 
 static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigned int size )
 {
     Esp32GpioState *gpioS = ESP32_GPIO( opaque );
 
-    if( addr  < 0x20 )
+    if( addr < 0x10 )
     {
         uint32_t oldOut    = gpioS->gpio_out;
         switch( addr ){
@@ -179,7 +202,17 @@ static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigne
             writeReg( GPIO_OFFSET+0x04, gpioS->gpio_out );
         }
     }
-    else if( addr < 0x38 )
+    else if( addr < 0x20 )                                 // GPIO32..39 output data
+    {
+        uint32_t oldOut1 = gpioS->gpio_out1;
+        switch( addr ){
+        case 0x10: gpioS->gpio_out1  =  value & 0xFFu; break; // GPIO_OUT1_REG
+        case 0x14: gpioS->gpio_out1 |=  value & 0xFFu; break; // GPIO_OUT1_W1TS_REG
+        case 0x18: gpioS->gpio_out1 &= ~value;         break; // GPIO_OUT1_W1TC_REG
+        }
+        if( gpioS->gpio_out1 != oldOut1 ) writeReg( GPIO_OFFSET+0x10, gpioS->gpio_out1 );
+    }
+    else if( addr < 0x2C )
     {
         uint32_t oldEnable = gpioS->gpio_enable;
         switch( addr ){
@@ -196,16 +229,26 @@ static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigne
             writeReg( GPIO_OFFSET+0x20, gpioS->gpio_enable );
         }
     }
+    else if( addr < 0x38 )                                 // GPIO32..39 output enable
+    {
+        uint32_t oldEnable1 = gpioS->gpio_enable1;
+        switch( addr ){
+        case 0x2C: gpioS->gpio_enable1  =  value & 0xFFu; break; // GPIO_ENABLE1_REG
+        case 0x30: gpioS->gpio_enable1 |=  value & 0xFFu; break; // GPIO_ENABLE1_W1TS_REG
+        case 0x34: gpioS->gpio_enable1 &= ~value;         break; // GPIO_ENABLE1_W1TC_REG
+        }
+        if( gpioS->gpio_enable1 != oldEnable1 ) writeReg( GPIO_OFFSET+0x2C, gpioS->gpio_enable1 );
+    }
     else if( addr < 0x88 )
     {
         switch( addr ){
-        case 0x38: gpioS->strap_mode      =  value; break; // A_GPIO_STRAP
-        case 0x44: gpioS->gpio_status[0]  =  value; break; // GPIO_STATUS_REG
-        case 0x48: gpioS->gpio_status[0] |=  value; break; // GPIO_STATUS_W1TS_REG
-        case 0x4C: clearStatus( gpioS, 0, value );  break; // GPIO_STATUS_W1TC_REG
-        case 0x50: gpioS->gpio_status[1]  =  value; break; // GPIO_STATUS1_REG
-        case 0x54: gpioS->gpio_status[1] |=  value; break; // GPIO_STATUS1_W1TS_REG
-        case 0x58: clearStatus( gpioS, 1, value );  break; // GPIO_STATUS1_W1TC_REG
+        case 0x38: gpioS->strap_mode = value;         break; // A_GPIO_STRAP
+        case 0x44: writeStatus( gpioS, 0, value,  0 ); break; // GPIO_STATUS_REG
+        case 0x48: writeStatus( gpioS, 0, value,  1 ); break; // GPIO_STATUS_W1TS_REG
+        case 0x4C: writeStatus( gpioS, 0, value, -1 ); break; // GPIO_STATUS_W1TC_REG
+        case 0x50: writeStatus( gpioS, 1, value,  0 ); break; // GPIO_STATUS1_REG
+        case 0x54: writeStatus( gpioS, 1, value,  1 ); break; // GPIO_STATUS1_W1TS_REG
+        case 0x58: writeStatus( gpioS, 1, value, -1 ); break; // GPIO_STATUS1_W1TC_REG
         }
     }
     else if( addr < 0x130 )                                //GPIO_PINXX_REG
@@ -215,6 +258,8 @@ static void esp32_gpio_write( void *opaque, hwaddr addr, uint64_t value, unsigne
         if( oldFunc != value ){
             gpioS->gpio_pin[func] = value;
             writeReg( GPIO_OFFSET+addr, value );
+            // INT_TYPE / INT_ENA may have changed: an already-active level fires right away.
+            esp32_gpio_update_irq( gpioS );
         }
     }
     else if( addr < 0x530 )                                //GPIO_FUNCY_IN_SEL_CFG_REG

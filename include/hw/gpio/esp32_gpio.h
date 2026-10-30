@@ -22,12 +22,18 @@ typedef struct Esp32GpioState {
     MemoryRegion iomem;
     qemu_irq irq;
     uint32_t gpio_out;
+    uint32_t gpio_out1;      /* GPIO_OUT1_REG: GPIO32..39 (only 32/33 can drive) */
     uint32_t strap_mode;
     uint32_t gpio_in[2];
     uint32_t gpio_status[2];
+    /* Derived from gpio_status and each GPIO_PINn_REG enable bits (TRM 4.12): never written by
+     * the guest, recomputed by esp32_gpio_update_irq(). */
     uint32_t gpio_pcpu_int[2];
     uint32_t gpio_acpu_int[2];
+    uint32_t gpio_pcpu_nmi_int[2];
+    uint32_t gpio_acpu_nmi_int[2];
     uint32_t gpio_enable;
+    uint32_t gpio_enable1;   /* GPIO_ENABLE1_REG: GPIO32..39 */
     uint32_t gpio_pin[40];
     uint32_t gpio_in_sel[256];
     uint32_t gpio_out_sel[256];
@@ -36,3 +42,8 @@ typedef struct Esp32GpioState {
 typedef struct Esp32GpioClass {
     SysBusDeviceClass parent_class;
 } Esp32GpioClass;
+
+/* vNext-B: the Core pushes each pad level change (GPIO_IN / GPIO_IN1 word) as it happens, so edge
+ * interrupts fire on the edge like the real chip instead of only when the guest polls GPIO_IN. */
+void esp32_gpio_vnext_bind(Esp32GpioState *s);
+void esp32_gpio_vnext_input(uint64_t address, uint64_t value);
