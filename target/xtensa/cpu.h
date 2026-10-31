@@ -530,6 +530,7 @@ struct CPUArchState {
     xtensa_mpu_entry mpu_fg[MAX_MPU_FOREGROUND_SEGMENTS];
     unsigned autorefill_idx;
     bool runstall;
+    bool runstall_waiti; /* in WAITI when RUNSTALL rose: still waiting once it drops */
     AddressSpace *address_space_er;
     MemoryRegion *system_er;
     int pending_irq_level; /* level of last raised IRQ */

@@ -207,6 +207,7 @@ static void xtensa_cpu_reset_hold(Object *obj)
 #ifndef CONFIG_USER_ONLY
     reset_mmu(env);
     s->halted = env->runstall;
+    env->runstall_waiti = false;
 #endif
     set_no_signaling_nans(!dfpu, &env->fp_status);
     set_use_first_nan(!dfpu, &env->fp_status);
