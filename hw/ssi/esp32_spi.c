@@ -321,7 +321,11 @@ static void esp32_spi_do_command( Esp32SpiState* s, uint32_t cmd_reg )
         break;
 
     case R_SPI_CMD_USR_MASK:
-        maybe_encrypt_data(s);
+        /* Só o controlador da flash (SPI0/SPI1) passa pelo bloco de criptografia da flash; um
+         * comando USR do HSPI/VSPI leva os dados como estão. Antes todo SPI.transfer() fazia aqui
+         * uma busca na árvore de objetos do QEMU (esp32_flash_encryption_find): metade do tempo da
+         * vCPU num laço de SPI byte a byte. */
+        if( s->number < 2 ) maybe_encrypt_data(s);
         if( FIELD_EX32(s->user_reg, SPI_USER, COMMAND) || FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN)) {
             t.cmd = FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_VALUE);
             t.cmd_bytes = bitlen_to_bytes(FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN));

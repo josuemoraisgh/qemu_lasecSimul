@@ -32,11 +32,17 @@ typedef struct Esp32FlashEncryptionState {
 
 } Esp32FlashEncryptionState;
 
-/* returns NULL unless there is exactly one device */
+/* returns NULL unless there is exactly one device. The device is created with the machine and
+ * never goes away: resolve it once (object_resolve_path_type() walks the whole QOM tree, and the
+ * flash cache and SPI command paths call this per operation). */
 static inline Esp32FlashEncryptionState *esp32_flash_encryption_find(void)
 {
-    Object *o = object_resolve_path_type("", TYPE_ESP32_FLASH_ENCRYPTION, NULL);
-    return o ? ESP32_FLASH_ENCRYPTION(o) : NULL;
+    static Esp32FlashEncryptionState *found;
+    if (!found) {
+        Object *o = object_resolve_path_type("", TYPE_ESP32_FLASH_ENCRYPTION, NULL);
+        found = o ? ESP32_FLASH_ENCRYPTION(o) : NULL;
+    }
+    return found;
 }
 
 bool esp32_flash_encryption_enabled(struct Esp32FlashEncryptionState* s);
