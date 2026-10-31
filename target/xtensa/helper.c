@@ -286,6 +286,8 @@ void xtensa_cpu_do_unaligned_access(CPUState *cs,
                                   addr);
 }
 
+hwaddr (*xtensa_tlb_fill_paddr)(CPUState *cs, hwaddr paddr);
+
 bool xtensa_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                          MMUAccessType access_type, int mmu_idx,
                          bool probe, uintptr_t retaddr)
@@ -303,9 +305,13 @@ bool xtensa_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                   __func__, address, access_type, mmu_idx, paddr, ret);
 
     if (ret == 0) {
+        hwaddr page = paddr & TARGET_PAGE_MASK;
+        if (xtensa_tlb_fill_paddr) {
+            page = xtensa_tlb_fill_paddr(cs, page);
+        }
         tlb_set_page(cs,
                      address & TARGET_PAGE_MASK,
-                     paddr & TARGET_PAGE_MASK,
+                     page,
                      access, mmu_idx, page_size);
         return true;
     } else if (probe) {

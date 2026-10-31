@@ -28,6 +28,9 @@ typedef struct Esp32CacheState Esp32CacheState;
 #define ESP32_CACHE_MMU_INVALID_VAL     0x100
 #define ESP32_CACHE_MMU_ENTRY_CHANGED   0x200     /* not a hardware flag; used here to check if the page data needs to be updated */
 #define ESP32_CACHE_MAX_PHYS_PAGES      0x100
+/* Where each region's illegal_access_trap_mem sits in the CPU address spaces (one window per
+ * Esp32CacheRegionType): 0x1000_0000 is reserved on the ESP32, nothing of the chip lives there. */
+#define ESP32_CACHE_GATED_BASE          0x10000000
 
 typedef enum Esp32CacheRegionType {
     ESP32_DCACHE_FLASH,
@@ -41,6 +44,11 @@ typedef struct Esp32CacheRegionState {
     MemoryRegion illegal_access_trap_mem;
     Esp32CacheRegionType type;
     hwaddr base;
+    /* The cache gate (CACHE_ENA and this region's MASK bit). `mem` stays mapped at `base`; while the
+     * gate is closed this core's TLB fills for the window go to gated_base, where
+     * illegal_access_trap_mem is (hw/xtensa/esp32.c, esp32_cache_gate_paddr()). */
+    bool gate_open;
+    hwaddr gated_base;
     uint32_t illegal_access_retval;
     bool illegal_access_trap_en;
     bool illegal_access_status;
@@ -105,7 +113,7 @@ typedef struct Esp32DportState {
      * (via CACHE_CTRL1's own MASK_DROM0/MASK_IRAM0 bits) independent of this stall's own cause --
      * a region that was never accessible in the first place must never gate the release. Each bit
      * here is set ONLY on a true enabled-by-this-region's-own-history -> disabled-by-a-different-
-     * core transition (esp32_cache_state_update() compares old vs. new `mem.enabled`, not just
+     * core transition (esp32_cache_state_update() compares old vs. new `gate_open`, not just
      * the new value), and cleared the instant THAT SAME region is observed enabled again,
      * regardless of who re-enabled it.
      *
@@ -152,6 +160,9 @@ typedef struct Esp32DportState {
 
 void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
 void esp32_dport_clear_appcpu_cache_wait_on_reset(Esp32DportState *s);
+/* A gate of `core_id`'s cache opened or closed: drops that core's TLB (hw/xtensa/esp32.c -- this file
+ * is common code and cannot reach the TCG TLB). */
+void esp32_cache_gate_changed(int core_id);
 
 /* E120 (EVIDENCE.md, 2026-09-05): links this DPORT instance to its machine's realized flash chip
  * (hw/xtensa/esp32.c's esp32_machine_init_spi_flash(), called after DPORT itself is realized, so

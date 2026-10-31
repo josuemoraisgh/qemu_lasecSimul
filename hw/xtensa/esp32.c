@@ -352,6 +352,41 @@ uint32_t esp32_soc_get_cpu_freq(void)
     return esp32_soc ? esp32_soc->cpu_clk_freq : 0;
 }
 
+/* The cache gate (hw/misc/esp32_dport.c, esp32_cache_set_gate()): a core's cache window stays mapped,
+ * and while that core's gate for it is closed its TLB fills for the window go to the region's trap at
+ * gated_base -- only where the window shows through the system map (the IROM0 window starts past the
+ * ROM, IRAM and RTC memory that share its 4 MB). */
+static hwaddr esp32_cache_gate_paddr(CPUState *cs, hwaddr paddr)
+{
+    Esp32SocState *s = esp32_soc;
+    if (!s || cs->cpu_index < 0 || cs->cpu_index >= ESP32_CPU_COUNT) {
+        return paddr;
+    }
+    Esp32CacheState *cache = &s->dport.cache_state[cs->cpu_index];
+    Esp32CacheRegionState *regions[] = { &cache->drom0, &cache->iram0, s->dport.has_psram ? &cache->dram1 : NULL };
+    for (size_t i = 0; i < ARRAY_SIZE(regions); i++) {
+        Esp32CacheRegionState *crs = regions[i];
+        if (!crs || crs->gate_open || paddr < crs->base || paddr >= crs->base + ESP32_CACHE_REGION_SIZE) {
+            continue;
+        }
+        MemoryRegionSection section = memory_region_find(&s->cpu_specific_mem[cs->cpu_index], paddr, 1);
+        const bool window = section.mr == &crs->mem;
+        if (section.mr) {
+            memory_region_unref(section.mr);
+        }
+        return window ? crs->gated_base + (paddr - crs->base) : paddr;
+    }
+    return paddr;
+}
+
+void esp32_cache_gate_changed(int core_id)
+{
+    CPUState *cpu = qemu_get_cpu(core_id);
+    if (cpu) {
+        tlb_flush(cpu);
+    }
+}
+
 static void esp32_clk_update( void* opaque, int n, int level )
 {
     //printf("Qemu: esp32_clk_update\n"); fflush( stdout );
@@ -513,17 +548,19 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
      * (esp32_intmatrix_get_raw_status_bits()), em vez de sempre ler zero. */
     s->dport.intmatrix_opaque = &s->intmatrix;
 
+    /* Each cache window stays mapped; with its gate closed the core's accesses reach the trap at
+     * gated_base (esp32_cache_gate_paddr()). */
     bool init_cache_err = false;
     if (s->dport.flash_blk)
     {
         for (int i = 0; i < ESP32_CPU_COUNT; ++i)
         {
             Esp32CacheRegionState *drom0 = &s->dport.cache_state[i].drom0;
-            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], drom0->base, &drom0->illegal_access_trap_mem, -2);
+            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], drom0->gated_base, &drom0->illegal_access_trap_mem, -2);
             memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], drom0->base, &drom0->mem, -1);
 
             Esp32CacheRegionState *iram0 = &s->dport.cache_state[i].iram0;
-            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], iram0->base, &iram0->illegal_access_trap_mem, -2);
+            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], iram0->gated_base, &iram0->illegal_access_trap_mem, -2);
             memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], iram0->base, &iram0->mem, -1);
         }
         init_cache_err = true;
@@ -533,11 +570,12 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
         for (int i = 0; i < ESP32_CPU_COUNT; ++i)
         {
             Esp32CacheRegionState *dram1 = &s->dport.cache_state[i].dram1;
-            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], dram1->base, &dram1->illegal_access_trap_mem, -2);
+            memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], dram1->gated_base, &dram1->illegal_access_trap_mem, -2);
             memory_region_add_subregion_overlap( &s->cpu_specific_mem[i], dram1->base, &dram1->mem, -1);
         }
         init_cache_err = true;
     }
+    xtensa_tlb_fill_paddr = esp32_cache_gate_paddr;
     if (init_cache_err) {
         qdev_connect_gpio_out_named( DEVICE(&s->dport), ESP32_DPORT_CACHE_ILL_IRQ_GPIO, 0,
                                     qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_CACHE_IA_INTR_SOURCE));

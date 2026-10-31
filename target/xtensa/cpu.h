@@ -571,6 +571,9 @@ struct ArchCPU {
 bool xtensa_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                          MMUAccessType access_type, int mmu_idx,
                          bool probe, uintptr_t retaddr);
+/* LasecSimul: lets the machine send one CPU's accesses to a physical page elsewhere when it fills the
+ * TLB (the ESP32 cache gate, hw/xtensa/esp32.c). NULL = the page itself. */
+extern hwaddr (*xtensa_tlb_fill_paddr)(CPUState *cs, hwaddr paddr);
 void xtensa_cpu_do_interrupt(CPUState *cpu);
 bool xtensa_cpu_exec_interrupt(CPUState *cpu, int interrupt_request);
 void xtensa_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr, vaddr addr,
