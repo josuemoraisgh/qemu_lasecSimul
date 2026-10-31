@@ -127,6 +127,11 @@ static double icount_global_ns;
  * reached on its own clock): idle until the others catch up (cpu_thread_is_idle), and the icount
  * warp must not move the clock while it waits -- it would skip time this vCPU never executed. */
 static bool icount_cpu_waiting[ICOUNT_CPU_CLOCKS];
+/* Virtual time each vCPU spent executing (its own instructions at the ps_per_inst in effect) and those
+ * instructions, since the last icount_take_cpu_activity(): vnext_b.c's real-time controller tells a vCPU
+ * busy the whole window from one that also sat in waiti. */
+static double icount_cpu_busy_ns[ICOUNT_CPU_CLOCKS];
+static int64_t icount_cpu_insns[ICOUNT_CPU_CLOCKS];
 
 static double *icount_cpu_clock(CPUState *cpu)
 {
@@ -191,9 +196,33 @@ static void icount_update_locked(CPUState *cpu)
     qatomic_set_i64(&timers_state.qemu_icount,
                     timers_state.qemu_icount + executed);
     if (executed > 0) {
-        *icount_cpu_clock(cpu) += (double)executed * ps_per_inst / 1000.0;
+        const double ns = (double)executed * ps_per_inst / 1000.0;
+        *icount_cpu_clock(cpu) += ns;
+        if (cpu->cpu_index >= 0 && cpu->cpu_index < ICOUNT_CPU_CLOCKS) {
+            icount_cpu_busy_ns[cpu->cpu_index] += ns;
+            icount_cpu_insns[cpu->cpu_index] += executed;
+        }
     }
     icount_update_global_locked();
+}
+
+int icount_take_cpu_activity(double *busy_ns, int64_t *insns, int max)
+{
+    const int count = max < ICOUNT_CPU_CLOCKS ? max : ICOUNT_CPU_CLOCKS;
+
+    seqlock_write_lock(&timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock);
+    for (int i = 0; i < ICOUNT_CPU_CLOCKS; i++) {
+        if (i < count && busy_ns) {
+            busy_ns[i] = icount_cpu_busy_ns[i];
+        }
+        if (i < count && insns) {
+            insns[i] = icount_cpu_insns[i];
+        }
+        icount_cpu_busy_ns[i] = 0.0;
+        icount_cpu_insns[i] = 0;
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock, &timers_state.vm_clock_lock);
+    return count;
 }
 
 int64_t icount_cpu_budget(CPUState *cpu, int64_t deadline_ns)

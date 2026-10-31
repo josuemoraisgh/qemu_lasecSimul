@@ -69,6 +69,9 @@ int64_t icount_cpu_budget(CPUState *cpu, int64_t deadline_ns);
 bool icount_cpu_waits(CPUState *cpu);
 /* LasecSimul: QEMU_CLOCK_VIRTUAL outside guest execution -- the slowest vCPU that is not halted. */
 int64_t icount_get_global_ns(void);
+/* LasecSimul: per vCPU (cpu_index < max), the virtual ns spent executing and the instructions executed
+ * since the previous call, which resets them; NULL arrays only reset. Returns how many were filled. */
+int icount_take_cpu_activity(double *busy_ns, int64_t *insns, int max);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);
