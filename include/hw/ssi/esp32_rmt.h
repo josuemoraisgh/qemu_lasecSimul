@@ -40,6 +40,9 @@ typedef struct Esp32RmtState {
     uint32_t txlim[ESP32_RMT_CHANNELS];
     uint32_t apb_conf;
     uint32_t apb_wr[ESP32_RMT_CHANNELS]; /* FIFO-mode write pointer (APB_FIFO_MASK = 0) */
+    uint32_t rx_wr[ESP32_RMT_CHANNELS];  /* the receiver's write pointer (MEM_WR_RST) */
+    bool rx_used[ESP32_RMT_CHANNELS];    /* STATUS.MEM_WADDR_EX shows the receiver's pointer */
+    uint64_t rx_cfg[ESP32_RMT_CHANNELS]; /* what the Core's receiver was last told (esp32_rmt_rx_config) */
     uint32_t data[ESP32_RMT_BUF_WORDS];
     Esp32RmtTx tx[ESP32_RMT_CHANNELS];
 } Esp32RmtState;
@@ -50,11 +53,17 @@ REG32(RMT_CH0CONF0, 0x20)
     FIELD(RMT_CHnCONF0, CARRIER_OUT_LV, 29, 1)
     FIELD(RMT_CHnCONF0, CARRIER_EN, 28, 1)
     FIELD(RMT_CHnCONF0, MEM_SIZE, 24, 4)
+    FIELD(RMT_CHnCONF0, IDLE_THRES, 8, 16)
     FIELD(RMT_CHnCONF0, DIV_CNT, 0, 8)
 REG32(RMT_CH0CONF1, 0x24)
     FIELD(RMT_CHnCONF1, IDLE_OUT_EN, 19, 1)
     FIELD(RMT_CHnCONF1, IDLE_OUT_LV, 18, 1)
     FIELD(RMT_CHnCONF1, REF_ALWAYS_ON, 17, 1)
+    FIELD(RMT_CHnCONF1, RX_FILTER_THRES, 8, 8)
+    FIELD(RMT_CHnCONF1, RX_FILTER_EN, 7, 1)
+    FIELD(RMT_CHnCONF1, MEM_OWNER, 5, 1)
+    FIELD(RMT_CHnCONF1, RX_EN, 1, 1)
+    FIELD(RMT_CHnCONF1, MEM_WR_RST, 2, 1)
     FIELD(RMT_CHnCONF1, TX_CONTI_MODE, 6, 1)
     FIELD(RMT_CHnCONF1, APB_MEM_RST, 4, 1)
     FIELD(RMT_CHnCONF1, MEM_RD_RST, 3, 1)
@@ -81,3 +90,8 @@ REG32(RMT_DATA, 0x800)
 #define ESP32_RMT_ITEM_SECOND   (1u << 2)  /* LEVEL1 starts FIRST_PS after LEVEL0 */
 #define ESP32_RMT_ITEM_IDLE     (1u << 3)  /* not an item: the idle level, no carrier */
 #define ESP32_RMT_ITEM_PS_SHIFT 8          /* [63:8] the first half's duration, in ps */
+#define ESP32_RMT_CORE_RX       0x480  /* + 8n: the receiver (esp32_rmt_rx_config) */
+
+/* vNext-B C2A (0x3FF56480): a word the Core's receiver recorded ([31:0], channel [34:32]) or, bit 36, the
+ * end of a reception (RX_END). */
+void esp32_rmt_vnext_rx(uint64_t value);
