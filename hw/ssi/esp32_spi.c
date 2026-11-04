@@ -23,6 +23,7 @@
 #include "hw/xtensa/esp32_clk.h"
 
 #include "../softmmu/simuliface.h"
+#include "../softmmu/vnext_b.h"
 
 enum {
     CMD_RES = 0xab,
@@ -50,18 +51,86 @@ static void esp32_spi_do_command(Esp32SpiState* state, uint32_t cmd_reg);
  * SPI engine always shifts MSB first, so an LSB-first byte is mirrored here. Sending
  * data_reg[index] -- a whole word per byte, past W15 from the 17th byte on -- put the low byte of
  * the wrong word on the wire: a PCD8544 driven by hardware SPI showed garbage. */
+static uint8_t esp32_spi_mirror_byte( uint8_t byte )
+{
+    uint8_t mirrored = 0;
+    for( int bit = 0; bit < 8; ++bit ) if( byte & (1u << bit) ) mirrored |= 0x80u >> bit;
+    return mirrored;
+}
+
 static uint8_t esp32_spi_tx_byte( Esp32SpiState* s, uint32_t index )
 {
     const uint32_t word = s->data_reg[(index / 4) % ESP32_SPI_BUF_WORDS];
     const unsigned lane = index % 4;
-    const bool big_endian = (s->user_reg >> 11) & 1u;
+    const bool big_endian = FIELD_EX32(s->user_reg, SPI_USER, WR_BYTE_ORDER);
     uint8_t byte = (uint8_t)(word >> (8 * (big_endian ? 3 - lane : lane)));
-    if( (s->ctrl_reg >> 26) & 1u ){
-        uint8_t mirrored = 0;
-        for( int bit = 0; bit < 8; ++bit ) if( byte & (1u << bit) ) mirrored |= 0x80u >> bit;
-        byte = mirrored;
-    }
+    if( FIELD_EX32(s->ctrl_reg, SPI_CTRL, WR_BIT_ORDER) ) byte = esp32_spi_mirror_byte(byte);
     return byte;
+}
+
+/* The `k`-th byte of a USR transaction as mirrored to the Core: [7:0] what MOSI shifts out, bit 8 =
+ * sample MISO during it, [31:16] where the received byte goes in the buffer. Full duplex
+ * (SPI_USER.DOUTDIN) runs the MOSI and MISO phases together; half duplex sends the MOSI bytes and then
+ * reads the MISO ones (ESP32 TRM, SPI, half-duplex). The MOSI phase reads W0 on, or W8 on with
+ * USR_MOSI_HIGHPART. Outside its own bytes MOSI keeps the level of the last bit it shifted out. */
+static uint32_t esp32_spi_wire_value( Esp32SpiState* s, int k )
+{
+    int tx = -1, rx = -1;
+    if( s->fullDuplex ) {
+        if( k < s->txBytes ) tx = k;
+        if( k < s->rxBytes ) rx = k;
+    } else if( k < s->txBytes ) {
+        tx = k;
+    } else {
+        rx = k - s->txBytes;
+    }
+    uint32_t value = s->mosiHold;
+    if( tx >= 0 ) {
+        const uint8_t byte = esp32_spi_tx_byte( s, tx + (FIELD_EX32(s->user_reg, SPI_USER, MOSI_HIGHPART) ? 32 : 0) );
+        s->mosiHold = (byte & 1u) ? 0xFFu : 0x00u;
+        value = byte;
+    }
+    if( rx >= 0 ) value |= 0x100u | ((uint32_t)rx << 16);
+    return value;
+}
+
+static Esp32SpiState *esp32_spi_by_number[4];
+
+/* vNext-B: a byte the Core sampled on MISO (adapter SPI engine), pushed through C2A at the buffer's
+ * address -- [7:0] the byte, bit 8 valid, [31:16] its place in the receive buffer: W0 on, or W8 on
+ * with SPI_USER.USR_MISO_HIGHPART, in SPI_USER.RD_BYTE_ORDER / SPI_CTRL.RD_BIT_ORDER. */
+void esp32_spi_vnext_rx( uint64_t address, uint64_t value )
+{
+    for( int n = 2; n < ARRAY_SIZE(esp32_spi_by_number); ++n ) {
+        Esp32SpiState *s = esp32_spi_by_number[n];
+        if( !s || address != s->iomem.addr + A_SPI_W0 ) continue;
+        if( !(value & 0x100u) || s->rxDelivered >= s->rxExpected ) return;
+        uint8_t byte = (uint8_t)value;
+        if( FIELD_EX32(s->ctrl_reg, SPI_CTRL, RD_BIT_ORDER) ) byte = esp32_spi_mirror_byte(byte);
+        const uint32_t pos = ((value >> 16) & 0xFFFFu) + (FIELD_EX32(s->user_reg, SPI_USER, MISO_HIGHPART) ? 32 : 0);
+        const unsigned lane = pos % 4;
+        const unsigned shift = 8 * (FIELD_EX32(s->user_reg, SPI_USER, RD_BYTE_ORDER) ? 3 - lane : lane);
+        uint32_t *word = &s->data_reg[(pos / 4) % ESP32_SPI_BUF_WORDS];
+        *word = (*word & ~(0xFFu << shift)) | ((uint32_t)byte << shift);
+        s->rxDelivered++;
+        return;
+    }
+}
+
+/* MISO bytes the Core has sampled by `now_ns`: wire byte k ends at wireStartNs + (k + 1) * wireByteNs,
+ * and the received bytes are the first rxBytes (full duplex) or those after the MOSI phase. */
+static int esp32_spi_rx_due( Esp32SpiState* s, int64_t now_ns )
+{
+    if( s->rxExpected == 0 || s->wireByteNs <= 0 || now_ns < s->wireStartNs ) return 0;
+    const int64_t done = (now_ns - s->wireStartNs) / s->wireByteNs;
+    const int64_t rx = s->fullDuplex ? done : done - s->txBytes;
+    return (int)MAX( 0, MIN( rx, (int64_t)s->rxExpected ) );
+}
+
+/* Duracao de um byte no fio (8 periodos de SCK), em ns. */
+static int64_t esp32_spi_byte_ns( Esp32SpiState* s )
+{
+    return (int64_t)((s->period_ps * 8 + 500) / 1000);
 }
 
 static void esp32_spi_event( void* opaque ) // Timer event
@@ -69,18 +138,12 @@ static void esp32_spi_event( void* opaque ) // Timer event
     Esp32SpiState *s = ESP32_SPI(opaque);
 
     s->dataBytes--;
-    //if( s->dataBytes ) m_arena->regData = s->data_reg[s->bytesDone+1];
-    //else               m_arena->regData = -1;
-
-    // Reading gets timed out in some cases, by now just write
-    //s->data_reg[s->bytesDone] = readReg( (s->iomem.addr & 0x000FFFFF)+0x80 ); //SPI Data buffer
     s->bytesDone++;
 
-    int bits = 8;
     if( s->dataBytes )
     {
-        writeReg( s->iomem.addr+0x80, esp32_spi_tx_byte( s, s->bytesDone ) );
-        timer_mod_ns( &s->event_timer, getQemu_ns()+s->period*bits );
+        writeReg( s->iomem.addr+0x80, esp32_spi_wire_value( s, s->bytesDone ) );
+        timer_mod_ns( &s->event_timer, getQemu_ns()+esp32_spi_byte_ns( s ) );
     }
     else{
         s->do_command = 0;
@@ -96,21 +159,21 @@ static void esp32_spi_event( void* opaque ) // Timer event
 
 static void write_clk_reg( Esp32SpiState* s, uint64_t value )
 {
+    /* SPI_CLOCK_REG (TRM): com SPI_CLK_EQU_SYSCLK (bit 31) o SCK e' o proprio APB_CLK; senao
+     * APB_CLK/((CLKDIV_PRE+1)*(CLKCNT_N+1)). O periodo sai em ps direto do divisor: em ns
+     * inteiros, 12,5 ns (80 MHz) virava 12 e 37,5 ns (26,67 MHz) virava 37, um SCK 4% e 1,3%
+     * mais rapido que o real. */
     uint32_t CLKDIV_PRE = (value & 0x7FFC0000) >> 18; // bits 18 to 30
     uint32_t CLKCNT_N   = (value & 0x0003F000) >> 12; // bits 12 to 17
-    uint32_t divider = (CLKDIV_PRE+1)*(CLKCNT_N+1);
-    //if( period_ns == 0 ) return;
+    const uint64_t divider = (value & 0x80000000u) ? 1 : (uint64_t)(CLKDIV_PRE+1)*(CLKCNT_N+1);
+    const uint64_t apb_freq = esp32_soc_get_apb_freq();
+    if( apb_freq == 0 ) return; /* no SoC clock (never after the RTC reset, see esp32_rtc_cntl_reset) */
 
-    uint32_t apb_freq = esp32_soc_get_apb_freq();
-    uint32_t spi_freq = esp32_soc_get_apb_freq()/divider;
+    const uint64_t period_ps = (divider * 1000000000000ull + apb_freq / 2) / apb_freq;
 
-    uint32_t period_ns = 1e9/spi_freq;
-    //if( period_ns < 500 ) period_ns = 500;
-
-    if( s->period == period_ns ) return;
-    s->period = period_ns;
-    //printf("write_clk_reg %i %i %i %i\n", CLKDIV_PRE, CLKCNT_N, apb_freq, period_ns);
-    writeReg( s->iomem.addr+0x18, period_ns*1000 );
+    if( s->period_ps == period_ps ) return;
+    s->period_ps = period_ps;
+    writeReg( s->iomem.addr+0x18, period_ps );
 }
 
 static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
@@ -138,6 +201,20 @@ static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
         r = BIT(R_SPI_SLAVE_TRANS_DONE_SHIFT) | BIT(R_SPI_SLAVE_TRANS_INTEN_SHIFT);
         break;
     case A_SPI_W0 ... A_SPI_W0 + (ESP32_SPI_BUF_WORDS - 1) * sizeof(uint32_t):
+        /* A MISO byte reaches the buffer through C2A once the Core passes the instant it was sampled.
+         * A read after that instant waits for it: sync (and replay this load) while fewer bytes have
+         * arrived than the wire has finished -- the C2A ring may not have held them all at once. */
+        if( s->rxDelivered < s->rxExpected ) {
+            const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            /* A sync at this same instant that brought nothing new means the byte never reached the
+             * Core: do not spin on it. */
+            const bool stalled = now == s->rxSyncNs && s->rxDelivered == s->rxSyncDelivered;
+            if( !stalled && s->rxDelivered < esp32_spi_rx_due( s, now ) ) {
+                s->rxSyncNs = now;
+                s->rxSyncDelivered = s->rxDelivered;
+                vnext_b_lockstep_sync_barrier();
+            }
+        }
         r = s->data_reg[(addr - A_SPI_W0) / sizeof(uint32_t)];
         break;
         //case A_SPI_EXT2: r = 0; break;
@@ -350,10 +427,18 @@ static void esp32_spi_do_command( Esp32SpiState* s, uint32_t cmd_reg )
     }
     if( s->number < 2 ) esp32_spi_transaction( s, &t );
     else{
-        s->dataBytes = MAX( t.data_tx_bytes, t.data_rx_bytes );
+        s->fullDuplex = FIELD_EX32(s->user_reg, SPI_USER, DOUTDIN);
+        s->txBytes = t.data_tx_bytes;
+        s->rxBytes = t.data_rx_bytes;
+        s->dataBytes = s->fullDuplex ? MAX( s->txBytes, s->rxBytes ) : s->txBytes + s->rxBytes;
         if( s->dataBytes == 0 ) return;
-
-        //printf("\nesp32_spi_cmd %i %i %i\n", s->number, s->bytesDone, s->dataBytes ); fflush( stdout );
+        /* Only the Core can sample MISO (vNext-B); without it the buffer keeps what was written. */
+        s->rxExpected = vnext_b_active() ? s->rxBytes : 0;
+        s->rxDelivered = 0;
+        s->rxSyncNs = -1;
+        s->wireStartNs = getQemu_ns();
+        s->wireByteNs = esp32_spi_byte_ns( s );
+        s->mosiHold = 0;
 
         s->bytesDone = 0;
         // Inicio real da transacao (numero>=2, HSPI/VSPI): ativa CS0 automaticamente ANTES do
@@ -361,9 +446,8 @@ static void esp32_spi_do_command( Esp32SpiState* s, uint32_t cmd_reg )
         // -- ver o fim espelhado em esp32_spi_event() acima. Nenhum firmware/biblioteca especifica
         // e' assumida: isto vale pra qualquer transacao SPI, USR ou nao, que chegue por este caminho.
         writeReg( s->iomem.addr+A_SPI_CMD, 1 );
-        writeReg( s->iomem.addr+0x80, esp32_spi_tx_byte( s, 0 ) );
-        int bits = 8;
-        timer_mod_ns( &s->event_timer, getQemu_ns()+s->period*bits);
+        writeReg( s->iomem.addr+0x80, esp32_spi_wire_value( s, 0 ) );
+        timer_mod_ns( &s->event_timer, getQemu_ns()+esp32_spi_byte_ns( s ) );
     }
 }
 
@@ -383,6 +467,9 @@ static void esp32_spi_reset(DeviceState *dev)
     s->user2_reg = FIELD_DP32(s->user2_reg, SPI_USER2, COMMAND_VALUE, 0);
     s->status_reg = 0;
     s->do_command = 0;
+    s->rxExpected = 0;
+    s->rxDelivered = 0;
+    if( s->number >= 0 && s->number < ARRAY_SIZE(esp32_spi_by_number) ) esp32_spi_by_number[s->number] = s;
 }
 
 static void esp32_spi_realize(DeviceState *dev, Error **errp)

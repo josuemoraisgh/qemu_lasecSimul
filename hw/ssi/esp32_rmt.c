@@ -11,6 +11,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "sysemu/sysemu.h"
 #include "hw/hw.h"
 #include "hw/sysbus.h"
@@ -19,142 +20,223 @@
 #include "hw/qdev-properties.h"
 #include "hw/ssi/ssi.h"
 #include "hw/ssi/esp32_rmt.h"
+#include "hw/xtensa/esp32_clk.h"
+#include "../softmmu/simuliface.h"
 
-#define DEBUG 0
+/* Transmitter (ESP32 TRM, Remote Control Peripheral). Each channel reads its items from its RAM blocks
+ * (MEM_SIZE blocks of 64 words from block n): a word is two halves {duration[14:0], level[15]}, the
+ * low half first, durations in channel ticks -- DIV_CNT (0 = 256) periods of APB_CLK (REF_ALWAYS_ON)
+ * or of the 1 MHz REF_TICK. A zero duration ends the transmission. The item is read when it starts:
+ * firmware refilling RAM behind the transmitter (wrap mode, MEM_TX_WRAP_EN, paced by the TX_THR event
+ * every TX_LIM items) races the real reader the same way. At the end comes TX_END and the idle level
+ * (IDLE_OUT_LV when IDLE_OUT_EN, else low); TX_CONTI_MODE starts over from the first item instead.
+ *
+ * The pin is driven by the Core (Esp32Adapter RMT engine): each item is mirrored when it starts, with
+ * both levels and the first half's duration in ps, and the carrier (CARRIER_EN, counted in base-clock
+ * cycles, applied to the CARRIER_OUT_LV level) when the transmission starts. */
 
-static void restart_timer( Esp32RmtState *s, int channel ) {
-    timer_mod_anticipate_ns( &s->rmt_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1250*s->txlim[channel] );
+static uint64_t esp32_rmt_base_ps(Esp32RmtState *s, int n)
+{
+    if (FIELD_EX32(s->conf1[n], RMT_CHnCONF1, REF_ALWAYS_ON)) {
+        const uint64_t apb = esp32_soc_get_apb_freq();
+        return apb ? (UINT64_C(1000000000000) + apb / 2) / apb : 12500;
+    }
+    return 1000000; /* REF_TICK, 1 MHz */
 }
 
-// send txlim data values, stop if a value is 0
-// set the correct raw int for tx_end or tx_thr_event
-static void send_data( Esp32RmtState *s, int channel )
+static uint64_t esp32_rmt_tick_ps(Esp32RmtState *s, int n)
 {
-    if(DEBUG) printf("send ch=%d limit=%d sent=%d \n",channel, s->txlim[channel], s->sent);
-    BusState *b = BUS(s->rmt);
-    BusChild *ch = QTAILQ_FIRST(&b->children);
-    SSIPeripheral *slave = NULL;
-    SSIPeripheralClass *ssc = NULL;
-    if(ch){
-       slave = SSI_PERIPHERAL(ch->child);
-       ssc   = SSI_PERIPHERAL_GET_CLASS(slave);
-    }
-    
-    // don't send data when interrupt hasn't been handled
-    // a real device can't do this but it's necessary because 
-    // qemu can't always keep up. 
-    if( s->int_raw & (1<<(channel+24) | (1<<(channel*3))) )
-    {
-        // send data when the interrupt is cleared
-        s->unsent_data=true;
-        if(DEBUG) printf("esp32_rmt_send_data waiting interrupt !!!!\n");
+    const uint32_t div = FIELD_EX32(s->conf0[n], RMT_CHnCONF0, DIV_CNT);
+    return (div ? div : 256) * esp32_rmt_base_ps(s, n);
+}
+
+static uint32_t esp32_rmt_mem_words(Esp32RmtState *s, int n)
+{
+    return MAX(1u, FIELD_EX32(s->conf0[n], RMT_CHnCONF0, MEM_SIZE)) * ESP32_RMT_BLOCK_WORDS;
+}
+
+static void esp32_rmt_update_irq(Esp32RmtState *s)
+{
+    qemu_set_irq(s->irq, (s->int_raw & s->int_en) != 0);
+}
+
+static void esp32_rmt_emit_item(Esp32RmtState *s, int n, uint64_t value)
+{
+    writeReg(s->iomem.addr + ESP32_RMT_CORE_ITEM + 4 * n, value);
+}
+
+static void esp32_rmt_emit_idle(Esp32RmtState *s, int n)
+{
+    const bool high = FIELD_EX32(s->conf1[n], RMT_CHnCONF1, IDLE_OUT_EN) &&
+                      FIELD_EX32(s->conf1[n], RMT_CHnCONF1, IDLE_OUT_LV);
+    esp32_rmt_emit_item(s, n, ESP32_RMT_ITEM_IDLE | (high ? ESP32_RMT_ITEM_LEVEL0 : 0));
+}
+
+static void esp32_rmt_tx_item(Esp32RmtState *s, int n);
+
+/* End of the last item: TX_END, then the idle level -- or, in continuous mode, the first item again. */
+static void esp32_rmt_tx_end(Esp32RmtState *s, int n)
+{
+    Esp32RmtTx *tx = &s->tx[n];
+    s->int_raw |= 1u << (3 * n);
+    esp32_rmt_update_irq(s);
+    const uint32_t first = s->data[(n * ESP32_RMT_BLOCK_WORDS) % ESP32_RMT_BUF_WORDS];
+    if (FIELD_EX32(s->conf1[n], RMT_CHnCONF1, TX_CONTI_MODE) && (first & 0x7FFFu) != 0) {
+        tx->rd = 0;
+        tx->ending = false;
+        esp32_rmt_tx_item(s, n);
         return;
     }
-    else s->unsent_data=false;
-    
-    int memsize=((s->conf0[channel]>>24)&0xf)*64;
-
-    int size;
-    if( s->apb_conf & R_RMT_APB_CONF_MEM_TX_WRAP_EN_MASK )
-        size = memsize;
-    else size = ESP32_RMT_BUF_WORDS;
-
-    for( int i=0; i<s->txlim[channel]; i++ )
-    {
-        int v = s->data[((i+s->sent)%memsize+channel*64)%size];
-
-        if( v == 0 )  // stop sending when we see a zero
-        {
-            s->int_raw |=   1<<(channel*3);   //set TX_END
-            s->int_raw &= ~(1<<(channel+24)); //clearTHR
-            s->sent = 0;
-            s->conf1[channel] &= ~R_RMT_CHnCONF1_TX_START_MASK;
-            if( s->int_en & (1<<(channel*3)) ) qemu_irq_raise(s->irq);
-            return;
-        }
-        if( ssc ) ssc->transfer( slave, v );
-        /// TODO: send
-    }
-    s->sent += s->txlim[channel];
-    s->int_raw |= 1<<(channel+24); //set THR
-    if( s->int_en & (1<<(channel+24))) qemu_irq_raise(s->irq);
-    restart_timer( s, channel );
+    /* TX_START is a trigger the hardware clears when the transmission ends: a later read-modify-write
+     * of CONF1 must not start it again. */
+    s->conf1[n] &= ~R_RMT_CHnCONF1_TX_START_MASK;
+    tx->active = false;
+    tx->ending = false;
+    timer_del(&tx->timer);
+    esp32_rmt_emit_idle(s, n);
 }
 
-static void esp32_rmt_timer_cb( void *opaque )
+/* The transmitter reaches item `rd`, at tx->start_ns + elapsed_ps. */
+static void esp32_rmt_tx_item(Esp32RmtState *s, int n)
 {
-    Esp32RmtState *s = ESP32_RMT(opaque);
-
-    for( int i=0; i<8; i++ ) {
-        if( s->conf1[i] & R_RMT_CHnCONF1_TX_START_MASK ) // send data for any enabled channels
-            send_data(s,i);
+    Esp32RmtTx *tx = &s->tx[n];
+    const uint32_t word = s->data[(n * ESP32_RMT_BLOCK_WORDS + tx->rd) % ESP32_RMT_BUF_WORDS];
+    const uint32_t dur0 = word & 0x7FFFu, dur1 = (word >> 16) & 0x7FFFu;
+    if (dur0 == 0) {
+        esp32_rmt_tx_end(s, n);
+        return;
     }
+    const uint64_t tick = esp32_rmt_tick_ps(s, n);
+    uint64_t value = ((uint64_t)dur0 * tick) << ESP32_RMT_ITEM_PS_SHIFT;
+    if ((word >> 15) & 1u) value |= ESP32_RMT_ITEM_LEVEL0;
+    if (dur1) value |= ESP32_RMT_ITEM_SECOND | ((word >> 31) ? ESP32_RMT_ITEM_LEVEL1 : 0);
+    esp32_rmt_emit_item(s, n, value);
+
+    bool last = dur1 == 0;
+    if (++tx->rd >= esp32_rmt_mem_words(s, n)) {
+        if (FIELD_EX32(s->apb_conf, RMT_APB_CONF, MEM_TX_WRAP_EN)) tx->rd = 0;
+        else last = true;
+    }
+    if (s->txlim[n] && ++tx->sent >= s->txlim[n]) {
+        tx->sent = 0;
+        s->int_raw |= 1u << (24 + n);
+        esp32_rmt_update_irq(s);
+    }
+    tx->elapsed_ps += (uint64_t)(dur0 + dur1) * tick;
+    tx->ending = last;
+    timer_mod_ns(&tx->timer, tx->start_ns + (int64_t)((tx->elapsed_ps + 500) / 1000));
+}
+
+static void esp32_rmt_tx_timer_cb(void *opaque)
+{
+    Esp32RmtTx *tx = opaque;
+    if (!tx->active) return;
+    if (tx->ending) esp32_rmt_tx_end(tx->owner, tx->channel);
+    else esp32_rmt_tx_item(tx->owner, tx->channel);
+}
+
+static void esp32_rmt_tx_start(Esp32RmtState *s, int n)
+{
+    Esp32RmtTx *tx = &s->tx[n];
+    tx->active = true;
+    tx->ending = false;
+    tx->sent = 0;
+    tx->elapsed_ps = 0;
+    tx->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const uint64_t base = esp32_rmt_base_ps(s, n);
+    const uint32_t high = s->carrier_duty[n] >> 16, low = s->carrier_duty[n] & 0xFFFFu;
+    const bool carrier = FIELD_EX32(s->conf0[n], RMT_CHnCONF0, CARRIER_EN) && high && low;
+    writeReg(s->iomem.addr + ESP32_RMT_CORE_CARRIER + 8 * n,
+             (carrier ? 1u : 0u) | (FIELD_EX32(s->conf0[n], RMT_CHnCONF0, CARRIER_OUT_LV) << 1) |
+             (((uint64_t)high * base) << ESP32_RMT_ITEM_PS_SHIFT));
+    writeReg(s->iomem.addr + ESP32_RMT_CORE_CARRIER + 8 * n + 4, (uint64_t)low * base);
+    esp32_rmt_tx_item(s, n);
 }
 
 static uint64_t esp32_rmt_read(void *opaque, hwaddr addr, unsigned int size)
 {
     Esp32RmtState *s = ESP32_RMT(opaque);
     uint32_t r = 0;
-    int channel=(addr-32)/8;
     switch (addr) {
-    case A_RMT_CH0CONF0 ... (A_RMT_CH0CONF0+8*8)-4:
-        if( addr & 0x4 ) r = s->conf1[channel];
-        else             r = s->conf0[channel];
+    case A_RMT_CH0CONF0 ... A_RMT_CH0CONF0 + 8 * ESP32_RMT_CHANNELS - 4: {
+        const int n = (addr - A_RMT_CH0CONF0) / 8;
+        r = (addr & 0x4) ? s->conf1[n] : s->conf0[n];
         break;
-    case A_RMT_INT_RAW: r = s->int_raw ; break;
+    }
+    case A_RMT_CH0STATUS ... A_RMT_CH0STATUS + 4 * ESP32_RMT_CHANNELS - 4: {
+        /* MEM_WADDR_EX [9:0], MEM_RADDR_EX [19:10], STATE [22:20] (1 = sending) */
+        const int n = (addr - A_RMT_CH0STATUS) / 4;
+        const uint32_t base = n * ESP32_RMT_BLOCK_WORDS;
+        r = ((base + s->apb_wr[n]) & 0x3FFu) | (((base + s->tx[n].rd) & 0x3FFu) << 10) |
+            ((s->tx[n].active ? 1u : 0u) << 20);
+        break;
+    }
+    case A_RMT_CH0ADDR ... A_RMT_CH0ADDR + 4 * ESP32_RMT_CHANNELS - 4:
+        r = s->apb_wr[(addr - A_RMT_CH0ADDR) / 4];
+        break;
+    case A_RMT_INT_RAW: r = s->int_raw; break;
     case A_RMT_INT_ST:  r = s->int_raw & s->int_en; break;
     case A_RMT_INT_ENA: r = s->int_en; break;
-    case A_RMT_TX_LIM ... A_RMT_TX_LIM+7*4:
-        channel=(addr-A_RMT_TX_LIM)/4;
-        r = s->txlim[channel];
+    case A_RMT_CH0CARRIER_DUTY ... A_RMT_CH0CARRIER_DUTY + 4 * ESP32_RMT_CHANNELS - 4:
+        r = s->carrier_duty[(addr - A_RMT_CH0CARRIER_DUTY) / 4];
         break;
-    case A_RMT_DATA ... A_RMT_DATA+(ESP32_RMT_BUF_WORDS-1)* 4:
-        r = s->data[(addr-A_RMT_DATA)/4];
+    case A_RMT_TX_LIM ... A_RMT_TX_LIM + 4 * ESP32_RMT_CHANNELS - 4:
+        r = s->txlim[(addr - A_RMT_TX_LIM) / 4];
         break;
     case A_RMT_APB_CONF: r = s->apb_conf; break;
+    case A_RMT_DATE: r = 0x16022600; break;
+    case A_RMT_DATA ... A_RMT_DATA + (ESP32_RMT_BUF_WORDS - 1) * 4:
+        r = s->data[(addr - A_RMT_DATA) / 4];
+        break;
     }
-    if(DEBUG) printf("esp32_rmt_read  0x%04lx= 0x%08x\n",(unsigned long) addr,r);
     return r;
 }
-
 
 static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
     Esp32RmtState *s = ESP32_RMT(opaque);
-
-    if(DEBUG) printf("esp32_rmt_write 0x%04lx= 0x%08lx\n",(unsigned long) addr, (unsigned long) value);
-
-//    if(addr<A_RMT_DATA) printf("rmt write %ld %ld\n",addr,value);
-
-    int channel;
     switch (addr) {
-    case A_RMT_CH0CONF0 ...  (A_RMT_CH0CONF0+8*8)-4:
-        channel=(addr-32)/8;
-        if((addr & 0x4)==0) {
-            s->conf0[channel] = value;
-        } else {
-            s->conf1[channel] = value;
-            if( value & 0x8 )  s->sent = 0; /*R_RMT_CHnCONF1_MEM_RD_RST_MASK*/
-            if( value & R_RMT_CHnCONF1_TX_START_MASK ) restart_timer( s, channel ); // start timer to send data
+    case A_RMT_CH0DATA ... A_RMT_CH0DATA + 4 * ESP32_RMT_CHANNELS - 4: {
+        /* FIFO access (APB_FIFO_MASK = 0): append to the channel's RAM. */
+        const int n = (addr - A_RMT_CH0DATA) / 4;
+        s->data[(n * ESP32_RMT_BLOCK_WORDS + s->apb_wr[n]) % ESP32_RMT_BUF_WORDS] = value;
+        s->apb_wr[n] = (s->apb_wr[n] + 1) % esp32_rmt_mem_words(s, n);
+        break;
+    }
+    case A_RMT_CH0CONF0 ... A_RMT_CH0CONF0 + 8 * ESP32_RMT_CHANNELS - 4: {
+        const int n = (addr - A_RMT_CH0CONF0) / 8;
+        if ((addr & 0x4) == 0) {
+            s->conf0[n] = value;
+            break;
         }
+        s->conf1[n] = value;
+        /* MEM_RD_RST moves the reader back to the first item, also mid-transmission: ESP-IDF stops a
+         * channel by writing an end marker there and resetting the pointer. */
+        if (FIELD_EX32(value, RMT_CHnCONF1, MEM_RD_RST)) s->tx[n].rd = 0;
+        if (FIELD_EX32(value, RMT_CHnCONF1, APB_MEM_RST)) s->apb_wr[n] = 0;
+        if (FIELD_EX32(value, RMT_CHnCONF1, TX_START) && !s->tx[n].active) esp32_rmt_tx_start(s, n);
         break;
-    case A_RMT_TX_LIM ... A_RMT_TX_LIM+7*4:
-        channel=(addr-A_RMT_TX_LIM)/4;
-        s->txlim[channel] = value;
+    }
+    case A_RMT_INT_ENA:
+        s->int_en = value;
+        esp32_rmt_update_irq(s);
         break;
-    case A_RMT_INT_ENA: s->int_en = value; break;
     case A_RMT_INT_CLR:
-        s->int_raw&=(~value);
-        if((s->int_raw & s->int_en ) == 0 ) qemu_irq_lower(s->irq);
-        if( s->unsent_data ) esp32_rmt_timer_cb(s);
+        s->int_raw &= ~value;
+        esp32_rmt_update_irq(s);
         break;
-    case A_RMT_DATA ... A_RMT_DATA+(ESP32_RMT_BUF_WORDS-1)*4:
-        s->data[(addr-A_RMT_DATA)/4] = value;
+    case A_RMT_CH0CARRIER_DUTY ... A_RMT_CH0CARRIER_DUTY + 4 * ESP32_RMT_CHANNELS - 4:
+        s->carrier_duty[(addr - A_RMT_CH0CARRIER_DUTY) / 4] = value;
+        break;
+    case A_RMT_TX_LIM ... A_RMT_TX_LIM + 4 * ESP32_RMT_CHANNELS - 4:
+        s->txlim[(addr - A_RMT_TX_LIM) / 4] = value & 0x1FFu;
         break;
     case A_RMT_APB_CONF: s->apb_conf = value; break;
+    case A_RMT_DATA ... A_RMT_DATA + (ESP32_RMT_BUF_WORDS - 1) * 4:
+        s->data[(addr - A_RMT_DATA) / 4] = value;
+        break;
     }
 }
-
 
 static const MemoryRegionOps esp32_rmt_ops = {
     .read =  esp32_rmt_read,
@@ -162,18 +244,25 @@ static const MemoryRegionOps esp32_rmt_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/* Reset values from ESP-IDF rmt_reg.h (every field's default). */
 static void esp32_rmt_reset(DeviceState *dev)
 {
     Esp32RmtState *s = ESP32_RMT(dev);
-    s->int_raw=0;
-    s->sent=0;
-    s->int_en=0;
-    qemu_irq_lower(s->irq);
-    timer_del( &s->rmt_timer );
-    for(int i=0;i<8;i++) {
-        s->conf0[i]=0;
-        s->conf1[i]=0;
+    for (int n = 0; n < ESP32_RMT_CHANNELS; n++) {
+        timer_del(&s->tx[n].timer);
+        s->tx[n].active = false;
+        s->tx[n].ending = false;
+        s->tx[n].rd = 0;
+        s->conf0[n] = 0x31100002;
+        s->conf1[n] = 0x00000f20;
+        s->carrier_duty[n] = 0x00400040;
+        s->txlim[n] = 0x80;
+        s->apb_wr[n] = 0;
     }
+    s->int_raw = 0;
+    s->int_en = 0;
+    s->apb_conf = 0;
+    qemu_irq_lower(s->irq);
 }
 
 static void esp32_rmt_realize(DeviceState *dev, Error **errp)
@@ -189,7 +278,11 @@ static void esp32_rmt_init(Object *obj)
                           TYPE_ESP32_RMT, 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
-    timer_init_ns( &s->rmt_timer, QEMU_CLOCK_VIRTUAL, esp32_rmt_timer_cb, s );
+    for (int n = 0; n < ESP32_RMT_CHANNELS; n++) {
+        s->tx[n].owner = s;
+        s->tx[n].channel = n;
+        timer_init_ns(&s->tx[n].timer, QEMU_CLOCK_VIRTUAL, esp32_rmt_tx_timer_cb, &s->tx[n]);
+    }
     s->rmt = ssi_create_bus(DEVICE(s), "rmt");
 }
 

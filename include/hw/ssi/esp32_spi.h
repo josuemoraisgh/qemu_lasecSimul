@@ -22,10 +22,21 @@ typedef struct Esp32SpiState {
 
     QEMUTimer event_timer;
 
-    uint32_t period;
+    uint64_t period_ps; /* um periodo de SCK, em ps (ver write_clk_reg) */
     int bytesDone;
     int dataBytes;
     int number;
+    /* USR transaction on the wire (HSPI/VSPI), see esp32_spi_wire_value() */
+    int txBytes;
+    int rxBytes;
+    bool fullDuplex;
+    uint8_t mosiHold;
+    int rxExpected;    /* MISO bytes of the transaction the Core samples (vNext-B), see esp32_spi_vnext_rx */
+    int rxDelivered;   /* ... and how many of them arrived */
+    int64_t wireStartNs; /* virtual time the transaction's first byte started on the wire */
+    int64_t wireByteNs;  /* duration of one byte on the wire */
+    int64_t rxSyncNs;    /* last sync a buffer read forced for MISO bytes, and what had arrived then */
+    int rxSyncDelivered;
 
     //bool use_cs;
 
@@ -65,6 +76,8 @@ FIELD(SPI_CMD, PER, 16, 1)
 
 REG32(SPI_ADDR, 0x04)
 REG32(SPI_CTRL, 0x08)
+FIELD(SPI_CTRL, WR_BIT_ORDER, 26, 1)
+FIELD(SPI_CTRL, RD_BIT_ORDER, 25, 1)
 REG32(SPI_STATUS, 0x10)
 FIELD(SPI_STATUS, STATUS, 0, 16)
 
@@ -76,7 +89,11 @@ FIELD(SPI_USER, ADDR, 30, 1)
 FIELD(SPI_USER, DUMMY, 29, 1)
 FIELD(SPI_USER, MISO, 28, 1)
 FIELD(SPI_USER, MOSI, 27, 1)
+FIELD(SPI_USER, MOSI_HIGHPART, 25, 1)
+FIELD(SPI_USER, MISO_HIGHPART, 24, 1)
 FIELD(SPI_USER, SIO, 16, 1)
+FIELD(SPI_USER, WR_BYTE_ORDER, 11, 1)
+FIELD(SPI_USER, RD_BYTE_ORDER, 10, 1)
 FIELD(SPI_USER, DOUTDIN, 0, 1)
 
 REG32(SPI_USER1, 0x20)
@@ -101,5 +118,8 @@ REG32(SPI_EXT0, 0xF0)
 REG32(SPI_EXT1, 0xF4)
 REG32(SPI_EXT2, 0xF8)
 REG32(SPI_EXT3, 0xFC)
+
+/* vNext-B: a byte the Core sampled on MISO, pushed through C2A at the buffer's address (A_SPI_W0). */
+void esp32_spi_vnext_rx(uint64_t address, uint64_t value);
 
 

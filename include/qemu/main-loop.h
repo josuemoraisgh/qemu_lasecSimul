@@ -91,6 +91,11 @@ int qemu_init_main_loop(Error **errp);
  */
 void main_loop_wait(int nonblocking);
 void main_loop_timeout( int64_t timeout_ns );
+/* Defined in util/main-loop.c. vNext-B sets main_loop_precise_idle_can_block so the precise idle
+ * wait of main_loop_timeout() may block on the loop's wait objects; the legacy arena registers
+ * main_loop_idle_wake_hook so that wait ends early when Core raises an IRQ or ends the Run. */
+extern bool main_loop_precise_idle_can_block;
+extern bool (*main_loop_idle_wake_hook)(void);
 
 /**
  * qemu_get_aio_context: Return the main loop's AioContext

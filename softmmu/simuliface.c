@@ -7,28 +7,19 @@
  * (at your option) any later version.
  */
 
-#include <sys/stat.h>
-#include <stdlib.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <stdio.h>
-#include <errno.h>
-#include <stdint.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
+/* qemu/osdep.h first, as in every QEMU source: on Windows it includes winsock2.h before
+ * windows.h (the reverse order makes winsock2.h warn), and it already brings the C/POSIX
+ * headers (stdio, stdlib, stdint, errno, fcntl, unistd, sys/stat) this file uses. */
+#include "qemu/osdep.h"
 
 #ifdef __linux__
 #include <sys/mman.h>
 #include <sys/shm.h>
-//#elif defined(_WIN32)
-//#include <windows.h>
 #endif
 
 #include "simuliface.h"
 #include "vnext_b.h"
 
-#include "qemu/osdep.h"
 #include "qemu-main.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
@@ -414,12 +405,7 @@ static void pushQueueEntry( uint64_t addr, uint64_t data, uint64_t action, uint6
 static bool publishQueueEntry( uint64_t addr, uint64_t data, uint64_t action,
                                bool serializeDeviceMmio )
 {
-    const uint64_t entryHostNs = get_clock();
-    const uint64_t entryVirtualNs = simuClockNs();
     ArenaTransaction transaction = arenaTransactionBegin(serializeDeviceMmio);
-    const uint64_t bqlReacquireHostNs = get_clock();
-    const bool willBackpressureWait = m_arena &&
-        (m_arena->queueWriteIndex - qatomic_load_acquire(&m_arena->queueReadIndex) >= QEMU_ARENA_QUEUE_DEPTH);
     if (!waitForSynch()) {
         arenaTransactionEnd(transaction);
         return false;
@@ -532,9 +518,7 @@ uint64_t readReg( uint64_t addr )
     /* Every read is synchronous guest MMIO dispatch.  Keep the originating
      * MemoryRegion serialized while waiting for Core, matching the protected
      * I2C burst mailbox path. */
-    const uint64_t entryHostNs = get_clock();
     ArenaTransaction transaction = arenaTransactionBegin(true);
-    const uint64_t bqlReacquireHostNs = get_clock();
     uint64_t now = simuClockNs();
     ++m_profileReadTransactions;
     m_lastQemuTime = now;
@@ -641,10 +625,7 @@ bool i2cBurstTransfer( uint32_t bus, const I2cBurstRequest* req, I2cBurstRespons
     /* Called synchronously from esp32.i2c MMIO.  Reacquire the BQL only after
      * the arena lock so another MTTCG vCPU cannot re-enter this device while
      * the mailbox request is in flight. */
-    const uint64_t entryHostNs = get_clock();
-    const uint64_t entryVirtualNs = simuClockNs();
     ArenaTransaction transaction = arenaTransactionBegin(true);
-    const uint64_t bqlReacquireHostNs = get_clock();
 
     /* Mantém ordem total com GPIO-matrix/IOMUX e demais writes já publicados. Sem esta barreira o
      * Core poderia resolver o burst antes de aplicar o roteamento de SDA/SCL que o precedeu. */
@@ -746,10 +727,6 @@ uint64_t getQemu_ps(void)
 {
     return simuClockNs()*1000;
 }
-
-/* Definido em util/main-loop.c: consultado pela espera ociosa sem BQL de main_loop_timeout()
- * (Windows) para acordar antes do próximo timer. */
-extern bool (*main_loop_idle_wake_hook)(void);
 
 /* Registrado em main_loop_idle_wake_hook: a espera ociosa sem BQL do laço principal acorda antes
  * do próximo timer quando o Core pede uma IRQ ou encerra o Run (ver qemu_main_loop()). */

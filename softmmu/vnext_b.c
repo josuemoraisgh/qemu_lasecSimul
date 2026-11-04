@@ -12,6 +12,10 @@
 #include "hw/char/esp32_uart.h"
 #include "hw/gpio/esp32_gpio.h"
 #include "hw/i2c/esp32_i2c.h"
+#include "hw/ssi/esp32_spi.h"
+#include "hw/misc/esp32_pcnt.h"
+#include "hw/misc/esp32_mcpwm.h"
+#include "hw/misc/esp32_twai.h"
 #include "hw/timer/esp32_timg.h"
 #include "softmmu/vnext_b_classify.h"
 #include "vnext_b.h"
@@ -30,7 +34,9 @@ typedef struct VnextEvent { uint64_t timestamp, sequence; uint32_t kind, flags, 
 typedef struct VnextRegion { uint64_t offset, bytes; uint32_t stride, count; } VnextRegion;
 typedef struct VnextEndpoint { uint32_t id, kind; uint64_t q2c, c2a, snapshot; uint32_t depth, stride, limit, reserved; } VnextEndpoint;
 typedef struct VnextLane { VnextRegion metadata, events; uint32_t depth, stride; } VnextLane;
-typedef struct VnextSnapshot { uint64_t publishSeq; uint8_t data[64]; } VnextSnapshot;
+/* data: GPIO_IN [0,8), GPIO_IN1 [8,16), ADC pad voltages [16,52), PCNT counters [56,72), MCPWM timer
+ * status [72,96), TWAI SR/TEC/REC [96,99) -- byte-identical to lasec_at_snapshot (LASEC_AT_SNAPSHOT_BYTES). */
+typedef struct VnextSnapshot { uint64_t publishSeq; uint8_t data[128]; } VnextSnapshot;
 typedef struct VnextResponse { uint64_t requestSeq, responseSeq; int32_t status; uint32_t bytes; uint8_t payload[64]; } VnextResponse;
 typedef struct VnextControl {
     uint64_t magic; uint32_t major, minor; uint64_t bytes, execution;
@@ -213,7 +219,13 @@ static bool vnext_lockstep_soft_address(uint64_t address) {
            (address >= UINT64_C(0x3FF50000) && address < UINT64_C(0x3FF51000)) || /* UART1 */
            (address >= UINT64_C(0x3FF6E000) && address < UINT64_C(0x3FF6F000)) || /* UART2 */
            (address >= UINT64_C(0x3FF64000) && address < UINT64_C(0x3FF66000)) || /* SPI2, SPI3 */
-           (address >= UINT64_C(0x3FF59000) && address < UINT64_C(0x3FF5A000));   /* LEDC */
+           (address >= UINT64_C(0x3FF59000) && address < UINT64_C(0x3FF5A000)) || /* LEDC */
+           (address >= UINT64_C(0x3FF56000) && address < UINT64_C(0x3FF57000)) || /* RMT (output items) */
+           /* TWAI configuration and TX buffer: nothing answers them; MOD, CMR, IER and the error counters
+            * do (a transmission, bus off, an interrupt), and hold. */
+           (address >= UINT64_C(0x3FF6B018) && address < UINT64_C(0x3FF6B020)) ||
+           address == UINT64_C(0x3FF6B034) || address == UINT64_C(0x3FF6B07C) ||
+           (address >= UINT64_C(0x3FF6B040) && address < UINT64_C(0x3FF6B074));
 }
 static QEMUTimer *vnext_lockstep_timer;
 static uint64_t vnext_lockstep_sync_count;
@@ -662,6 +674,45 @@ uint64_t vnext_b_gpio_read(uint64_t address) {
     return value;
 }
 
+/* Voltage on ADC pad `pad` (0..7 = ADC1_CH0..7, 8..17 = ADC2_CH0..9) in tenths of mV, from bytes 16-51
+ * of the snapshot the Core publishes with GPIO_IN (McuComponent::publishVnextBGpioInputsLocked). The
+ * caller syncs first (vnext_b_lockstep_input_barrier), exactly as for a GPIO_IN read. */
+uint32_t vnext_b_adc_pad_tenths_mv(unsigned pad) {
+    if (!vnext_b_active() || pad >= 18) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint16_t value = 0;
+    memcpy(&value, s->data + 16 + 2 * pad, sizeof(value));
+    return value;
+}
+
+/* Counter of PCNT unit `unit` (signed 16 bits), bytes 56-71 of the snapshot. Same sync rule as above. */
+int32_t vnext_b_pcnt_count(unsigned unit) {
+    if (!vnext_b_active() || unit >= 8) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    int16_t value = 0;
+    memcpy(&value, s->data + 56 + 2 * unit, sizeof(value));
+    return value;
+}
+
+/* MCPWM timer status (TIMERn_STATUS: value [15:0], direction 16) of timer `index` (unit * 3 + timer),
+ * bytes 72-95 of the snapshot. Same sync rule as above. */
+uint32_t vnext_b_mcpwm_timer_status(unsigned index) {
+    if (!vnext_b_active() || index >= 6) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint32_t value = 0;
+    memcpy(&value, s->data + 72 + 4 * index, sizeof(value));
+    return value;
+}
+
+/* TWAI SR (TBS..BS) | TEC << 8 | REC << 16, bytes 96-99 of the snapshot. Same sync rule as above. */
+uint32_t vnext_b_twai_state(void) {
+    if (!vnext_b_active()) return 0x3c;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint32_t value = 0;
+    memcpy(&value, s->data + 96, sizeof(value));
+    return value;
+}
+
 static bool vnext_i2c_address(uint64_t address, unsigned *bus, bool *status) {
     if (address >= UINT64_C(0x3FF53000) && address < UINT64_C(0x3FF53100)) {
         *bus = 0; *status = address == UINT64_C(0x3FF53008); return true;
@@ -798,6 +849,19 @@ static void vnext_consume_c2a(void) {
                 /* Pad level change pushed by the Core: edge interrupts fire now, not on the
                  * guest's next GPIO_IN poll (the snapshot stays the synchronous read path). */
                 esp32_gpio_vnext_input(address, value);
+            } else if (address == UINT64_C(0x3FF64080) || address == UINT64_C(0x3FF65080)) {
+                /* HSPI/VSPI A_SPI_W0: a byte the Core sampled on MISO. */
+                esp32_spi_vnext_rx(address, value);
+            } else if (address >= UINT64_C(0x3FF57090) && address < UINT64_C(0x3FF570B0)) {
+                /* PCNT_Un_STATUS: an event the Core's counter latched. */
+                esp32_pcnt_vnext_event(address, value);
+            } else if ((address >= UINT64_C(0x3FF5E000) && address < UINT64_C(0x3FF5E128)) ||
+                       (address >= UINT64_C(0x3FF6C000) && address < UINT64_C(0x3FF6C128))) {
+                /* MCPWM: an interrupt event, a capture value or a fault status from the Core. */
+                esp32_mcpwm_vnext_event(address, value);
+            } else if (address >= UINT64_C(0x3FF6B000) && address < UINT64_C(0x3FF6B080)) {
+                /* TWAI: an interrupt event, an ALC/ECC capture, bus off, or a received frame. */
+                esp32_twai_vnext_event(address, value);
             }
         }
         qatomic_fetch_add(&vnext_control->artifactProgress, 1);
@@ -1074,6 +1138,21 @@ void vnext_b_lockstep_input_barrier(void) {
     /* Leave cpu_exec() (exit_request) before replaying the load: a bare cpu_loop_exit_restore()
      * resumes inside cpu_exec(), which never checks cpu_can_run() -- the vCPU spun on this load
      * for the whole hold, fighting the main loop for the BQL and free to take interrupts. */
+    cpu_exit(cpu);
+    cpu_loop_exit_restore(cpu, cpu->mem_io_pc);
+}
+
+/* MMIO read of something the Core already produced but QEMU has not received yet (vCPU context, BQL
+ * held): sync at this instant even when the snapshot would count as exact, and replay the load once the
+ * Core caught up -- its C2A is consumed before the release. Each round drains the C2A ring, so a caller
+ * that only asks for what was produced up to now converges. */
+void vnext_b_lockstep_sync_barrier(void) {
+    CPUState *cpu = vnext_exec_cpu();
+    if (!vnext_lockstep || !cpu) return;
+    if (!qatomic_read(&vnext_lockstep_holding)) {
+        vnext_lockstep_reason_count[0]++;
+        vnext_lockstep_request(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     cpu_exit(cpu);
     cpu_loop_exit_restore(cpu, cpu->mem_io_pc);
 }
@@ -1367,6 +1446,11 @@ int vnext_b_main(int argc, char **argv) {
 }
 #else
 int vnext_b_main(int argc, char **argv) { (void)argc; (void)argv; return 1; }
+uint32_t vnext_b_adc_pad_tenths_mv(unsigned pad) { (void)pad; return 0; }
+int32_t vnext_b_pcnt_count(unsigned unit) { (void)unit; return 0; }
+uint32_t vnext_b_mcpwm_timer_status(unsigned index) { (void)index; return 0; }
+uint32_t vnext_b_twai_state(void) { return 0x3c; }
+void vnext_b_lockstep_sync_barrier(void) {}
 bool vnext_b_lockstep_hold(void) { return false; }
 void vnext_b_lockstep_input_barrier(void) {}
 void vnext_b_lockstep_account_exec(int64_t host_ns) { (void)host_ns; }

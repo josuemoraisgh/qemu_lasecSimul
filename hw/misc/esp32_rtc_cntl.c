@@ -184,6 +184,13 @@ static void esp32_rtc_cntl_reset(DeviceState *dev)
     Esp32RtcCntlState *s = ESP32_RTC_CNTL(dev);
 
     s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    /* RTC_CNTL_CLK_CONF reset values: SoC clock on XTAL, slow clock on the 150 kHz RC, fast clock
+     * on the 8 MHz RC. Propagated to the SoC (esp32_clk_update) so APB_CLK and the CPU clock are
+     * the reset ones, not 0 or whatever the firmware had switched to before this reset. */
+    s->rtc_slowclk = ESP32_SLOW_CLK_RC;
+    s->rtc_fastclk = ESP32_FAST_CLK_8M;
+    s->soc_clk = ESP32_SOC_CLK_XTAL;
+    esp32_rtc_update_clk(s);
 }
 
 static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)

@@ -30,7 +30,6 @@
  * TCG despachar direto nesta região: com 0x100, a página virava um subpage e todo acesso passava
  * por subpage_read()/prepare_mmio_access(), que tomam o BQL mesmo com lockless_io. */
 #define TIMG_REGFILE_SIZE 0x1000
-#define TIMG_INTERRUPT_WDT_REALTIME_SCALE_DEFAULT 100
 #define TIMG_INTERRUPT_WDT_SCALE_MAX 100
 
 static Esp32TimgState *esp32_timg_tg0;
@@ -614,7 +613,6 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
                                               (uint32_t)ws->prescale,
                                               ws->parent->apb_freq_hz,
                                               ws->parent->wdt_time_scale);
-    uint64_t ns_to_timeout = deadline.remaining_ns;
     /*
      * Em mttcg-realtime, QEMU_CLOCK_VIRTUAL acompanha o relógio de parede, mas uma vCPU Xtensa
      * emulada não executa as instruções de uma seção crítica na velocidade do ESP32 real. O
@@ -627,7 +625,7 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
      */
     TIMG_DEBUG_LOG("%s: TG%d ns=0x%08llx stage %d count=0x%08llx count_to_timeout=0x%08llx ns_to_timeout=0x%08llx\n",
                    __func__, ws->parent->id, ns_now, ws->cur_stage, cur_count,
-                   deadline.remaining_ticks, ns_to_timeout);
+                   deadline.remaining_ticks, deadline.remaining_ns);
     timer_mod_anticipate_ns(&ws->stage_timer, (int64_t)deadline.deadline_ns);
 }
 
@@ -759,13 +757,15 @@ static void esp32_timg_wdt_cb(void *opaque)
 static void esp32_timg_realize(DeviceState *dev, Error **errp)
 {
     Esp32TimgState *s = ESP32_TIMG(dev);
-    const char *execution_mode = getenv("LASECSIMUL_ESP32_EXECUTION_MODE");
-    const bool deterministic =
-        execution_mode && !strcmp(execution_mode, "deterministic");
+    /* Both MWDTs time out on the chip's own clock. The ESP32 always runs in lockstep with -icount,
+     * where QEMU_CLOCK_VIRTUAL is the guest's time; the x100 budget only made sense under MTTCG,
+     * whose virtual clock followed the host. That mode is gone, and since the adapter stopped
+     * setting LASECSIMUL_ESP32_EXECUTION_MODE the x100 applied to every session: an interrupt WDT
+     * of 300 ms fired after 30 s and a task WDT of 5 s after 500 s. LASECSIMUL_ESP32_WDT_SCALE is
+     * kept as an explicit diagnostic override only. */
     const char *scale_env = getenv("LASECSIMUL_ESP32_WDT_SCALE");
     const bool explicit_scale = scale_env && *scale_env;
-    unsigned scale = deterministic
-        ? 1 : TIMG_INTERRUPT_WDT_REALTIME_SCALE_DEFAULT;
+    unsigned scale = 1;
 
     if (explicit_scale) {
         unsigned parsed = 0;
@@ -777,29 +777,16 @@ static void esp32_timg_realize(DeviceState *dev, Error **errp)
             scale = parsed;
         }
     }
-    /* In MTTCG realtime both timer-group watchdogs use QEMU_CLOCK_VIRTUAL,
-     * which follows host time while a vCPU can be descheduled. Keep both
-     * watchdogs enabled, but apply the measured emulation-time budget. */
-    s->wdt_time_scale = deterministic ? 1 : scale;
+    s->wdt_time_scale = scale;
     if (s->id == 0) {
         esp32_timg_tg0 = s;
     }
-    /*
-     * No modo realtime, o relogio do watchdog segue o host enquanto a vCPU emulada pode deixar
-     * de progredir por agendamento, solver eletrico e IPC. O mesmo orçamento escalado agora se
-     * aplica aos dois MWDTs; eles continuam ativos e LASECSIMUL_ESP32_WDT_SCALE permite o valor
-     * explícito para diagnostico.
-     */
     if (s->id == 1) {
         if (s->wdt_disable) {
-            fprintf(stderr,
-                    "[LasecSimul] interrupt-wdt disabled (mttcg-realtime; enable:"
-                    " LASECSIMUL_ESP32_WDT_SCALE=1)\n");
+            fprintf(stderr, "[LasecSimul] interrupt-wdt disabled (wdt_disable property)\n");
         } else {
-            fprintf(stderr,
-                    "[LasecSimul] interrupt-wdt scale=%u (%s)\n",
-                    s->wdt_time_scale,
-                    deterministic ? "deterministic" : "explicit realtime override");
+            fprintf(stderr, "[LasecSimul] interrupt-wdt scale=%u (%s)\n", s->wdt_time_scale,
+                    explicit_scale ? "LASECSIMUL_ESP32_WDT_SCALE" : "chip timing");
         }
         fflush(stderr);
     }

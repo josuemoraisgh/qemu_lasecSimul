@@ -270,6 +270,8 @@ static void esp32_soc_reset(DeviceState *dev)
     esp32_log_reset(s, s->requested_reset,
                     s->requested_reset_source ? s->requested_reset_source : "OTHER");
 
+    /* The RTC reset also puts the SoC clock back on XTAL and propagates it (esp32_clk_update): until
+     * then APB_CLK read 0 and the boot ROM's SPI_CLOCK_REG write divided by it. */
     if( s->requested_reset & ESP32_SOC_RESET_RTC ) device_cold_reset( DEVICE(&s->rtc_cntl) );
 
     if( s->requested_reset & ESP32_SOC_RESET_PERIPH )
@@ -416,9 +418,16 @@ static void esp32_clk_update( void* opaque, int n, int level )
         new_apb_clk_freq = s->rtc_cntl.xtal_apb_freq;
         new_cpu_clk_freq = new_apb_clk_freq;
     }
+    /* Only a real change reaches the clock consumers. The SoC starts on the reset clock (XTAL, see
+     * esp32_soc_init), so the RTC reset during machine creation -- inside qemu_init, before the
+     * timer and vCPU machinery may be touched -- changes nothing here; a later RTC reset after the
+     * PLL was on does move CPU and APB back to XTAL. */
+    if( new_apb_clk_freq == s->apb_clk_freq && new_cpu_clk_freq == s->cpu_clk_freq ) return;
     s->apb_clk_freq = new_apb_clk_freq;
     s->cpu_clk_freq = new_cpu_clk_freq;
-    qdev_prop_set_int32( DEVICE(&s->frc_timer), "apb_freq", s->apb_clk_freq );
+    for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
+        qdev_prop_set_int32( DEVICE(&s->frc_timer[i]), "apb_freq", s->apb_clk_freq );
+    }
     qdev_prop_set_int32( DEVICE(&s->timg[0])  , "apb_freq", s->apb_clk_freq );
     qdev_prop_set_int32( DEVICE(&s->timg[1])  , "apb_freq", s->apb_clk_freq );
 
@@ -605,6 +614,22 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     qdev_realize( DEVICE(&s->ledc), &s->periph_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->ledc, DR_REG_LEDC_BASE);
 
+    /* PCNT was unmapped: the first access raised LoadStorePIFAddrError (Guru Meditation). */
+    qdev_realize( DEVICE(&s->pcnt), &s->periph_bus, &error_fatal);
+    esp32_soc_add_periph_device( sys_mem, &s->pcnt, DR_REG_PCNT_BASE);
+
+    /* MCPWM0/1 were unmapped too (Guru Meditation on the first access). */
+    for (int i = 0; i < 2; ++i) {
+        const hwaddr mcpwm_base[] = { DR_REG_PWM_BASE, DR_REG_PWM1_BASE };
+        qdev_prop_set_uint32( DEVICE(&s->mcpwm[i]), "unit", i );
+        qdev_realize( DEVICE(&s->mcpwm[i]), &s->periph_bus, &error_fatal);
+        esp32_soc_add_periph_device( sys_mem, &s->mcpwm[i], mcpwm_base[i]);
+    }
+
+    /* TWAI (CAN) was unmapped as well. */
+    qdev_realize( DEVICE(&s->twai), &s->periph_bus, &error_fatal);
+    esp32_soc_add_periph_device( sys_mem, &s->twai, DR_REG_CAN_BASE);
+
     qdev_realize( DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
 
@@ -623,6 +648,10 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_gpio_vnext_bind( &s->gpio );
     /* LEDC: DUTY_CHNG_END of a fade (ledc_fade_start waits for it). */
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->ledc), 0, qdev_get_gpio_in(intmatrix_dev, ETS_LEDC_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->pcnt), 0, qdev_get_gpio_in(intmatrix_dev, ETS_PCNT_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->mcpwm[0]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_PWM0_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->mcpwm[1]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_PWM1_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->twai), 0, qdev_get_gpio_in(intmatrix_dev, ETS_CAN_INTR_SOURCE));
 
     for (int i = 0; i < ESP32_UART_COUNT; ++i)
     {
@@ -796,6 +825,10 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "intmatrix"    , &s->intmatrix    , TYPE_ESP32_INTMATRIX );
     object_initialize_child( obj, "crosscore_int", &s->crosscore_int, TYPE_ESP32_CROSSCORE_INT );
     object_initialize_child( obj, "rtc_cntl"     , &s->rtc_cntl     , TYPE_ESP32_RTC_CNTL );
+    /* Reset clock: XTAL, CPU = APB = 40 MHz -- the frequency the CPU cores (clock_freq_khz) and the
+     * timers (their apb_freq default) already start on. */
+    s->apb_clk_freq = s->rtc_cntl.xtal_apb_freq;
+    s->cpu_clk_freq = s->rtc_cntl.xtal_apb_freq;
 
     for( int i=0; i<ESP32_FRC_COUNT; ++i) {
         snprintf(name, sizeof(name), "frc%d", i);
@@ -821,6 +854,10 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "sha" , &s->sha , TYPE_ESP32_SHA);
     object_initialize_child( obj, "aes" , &s->aes , TYPE_ESP32_AES);
     object_initialize_child( obj, "ledc", &s->ledc, TYPE_ESP32_LEDC);
+    object_initialize_child( obj, "pcnt", &s->pcnt, TYPE_ESP32_PCNT);
+    object_initialize_child( obj, "mcpwm0", &s->mcpwm[0], TYPE_ESP32_MCPWM);
+    object_initialize_child( obj, "mcpwm1", &s->mcpwm[1], TYPE_ESP32_MCPWM);
+    object_initialize_child( obj, "twai", &s->twai, TYPE_ESP32_TWAI);
     object_initialize_child( obj, "rsa" , &s->rsa , TYPE_ESP32_RSA);
     object_initialize_child( obj, "sens", &s->sens, TYPE_ESP32_SENS);
     object_initialize_child( obj, "ana" , &s->ana , TYPE_ESP32_ANA);

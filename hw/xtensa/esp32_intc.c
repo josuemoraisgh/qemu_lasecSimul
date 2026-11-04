@@ -24,29 +24,48 @@
 
 #define IRQ_MAP(cpu, input) s->irq_map[cpu][input]
 
+/* A CPU interrupt input is the OR of every source the matrix maps to it on that CPU (TRM, Interrupt
+ * Matrix): a shared interrupt (ESP_INTR_FLAG_SHARED) stays up while any of its sources is up. The
+ * line is driven only when that OR changes, so one source dropping while another holds an
+ * edge-triggered interrupt is no new edge. CPU interrupts that are not external inputs (timers,
+ * software, profiling, and 6 = "not mapped") have no line. */
+static void esp32_intmatrix_update_line(Esp32IntMatrixState *s, int cpu, int out_index)
+{
+    if (s->outputs[cpu] == NULL || out_index < 0 || out_index >= 32) {
+        return;
+    }
+    const XtensaConfig *config = s->cpu[cpu]->env.config;
+    for (int int_index = 0; int_index < config->nextint; ++int_index) {
+        if (config->extint[int_index] != out_index) {
+            continue;
+        }
+        bool level = false;
+        for (int n = 0; n < ESP32_INT_MATRIX_INPUTS && !level; ++n) {
+            level = IRQ_MAP(cpu, n) == out_index && s->irq_raw[n];
+        }
+        const uint32_t bit = 1u << out_index;
+        if (level != ((s->line_level[cpu] & bit) != 0)) {
+            s->line_level[cpu] ^= bit;
+            qemu_set_irq(s->outputs[cpu][int_index], level);
+        }
+        return;
+    }
+}
+
 static void esp32_intmatrix_irq_handler(void *opaque, int n, int level)
 {
     Esp32IntMatrixState *s = ESP32_INTMATRIX(opaque);
 
-    s->irq_raw[n] = level;
+    s->irq_raw[n] = level != 0;
     for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
-        if (s->outputs[i] == NULL) {
-            continue;
-        }
-        int out_index = IRQ_MAP(i, n);
-        for (int int_index = 0; int_index < s->cpu[i]->env.config->nextint; ++int_index) {
-            if (s->cpu[i]->env.config->extint[int_index] == out_index) {
-                qemu_set_irq(s->outputs[i][int_index], level);
-                break;
-            }
-        }
+        esp32_intmatrix_update_line(s, i, IRQ_MAP(i, n));
     }
 }
 
 static inline uint8_t* get_map_entry(Esp32IntMatrixState* s, hwaddr addr)
 {
     int source_index = addr / sizeof(uint32_t);
-    if (source_index > ESP32_INT_MATRIX_INPUTS * ESP32_CPU_COUNT) {
+    if (source_index >= ESP32_INT_MATRIX_INPUTS * ESP32_CPU_COUNT) {
         error_report("%s: source_index %d out of range", __func__, source_index);
         return NULL;
     }
@@ -65,20 +84,17 @@ static uint64_t esp32_intmatrix_read(void* opaque, hwaddr addr, unsigned int siz
 static void esp32_intmatrix_write(void* opaque, hwaddr addr, uint64_t value, unsigned int size)
 {
     Esp32IntMatrixState *s = ESP32_INTMATRIX(opaque);
-    int source_index = (addr / sizeof(uint32_t)) % ESP32_INT_MATRIX_INPUTS;
     int cpu_index = (addr / sizeof(uint32_t)) / ESP32_INT_MATRIX_INPUTS;
     uint8_t* map_entry = get_map_entry(s, addr);
-    if (value == INTMATRIX_UNINT_VALUE) {
-        int si = s->irq_raw[source_index];
-        esp32_intmatrix_irq_handler(s, source_index, 0);
-        s->irq_raw[source_index] = si;
+    if (map_entry == NULL) {
+        return;
     }
-    if (map_entry != NULL) {
-        *map_entry = value & 0x1f;
-    }
-    if (value != INTMATRIX_UNINT_VALUE && s->irq_raw[source_index]) {
-        esp32_intmatrix_irq_handler(s, source_index, 1);
-    }
+    /* Remapping a source moves it from one interrupt input of this CPU to another: both lines are
+     * recomputed, and the other CPU's mapping of the same source is untouched. */
+    const int old_index = *map_entry;
+    *map_entry = value & 0x1f;
+    esp32_intmatrix_update_line(s, cpu_index, old_index);
+    esp32_intmatrix_update_line(s, cpu_index, *map_entry);
 }
 
 /* Ver .spec 32.5.16 -- expoe o estado bruto ("raw", antes de roteamento) das fontes de interrupcao
@@ -112,6 +128,7 @@ static void esp32_intmatrix_reset(DeviceState *dev)
     Esp32IntMatrixState *s = ESP32_INTMATRIX(dev);
     memset(s->irq_raw, 0, sizeof(s->irq_raw));
     memset(s->irq_map, INTMATRIX_UNINT_VALUE, sizeof(s->irq_map));
+    memset(s->line_level, 0, sizeof(s->line_level));
     for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
         if (s->outputs[i] == NULL) {
             continue;

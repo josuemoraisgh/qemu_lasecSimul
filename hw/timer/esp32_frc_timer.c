@@ -211,7 +211,7 @@ static void esp32_frc_timer_init(Object *obj)
 
     timer_init_ns(&s->alarm_timer, QEMU_CLOCK_VIRTUAL, esp32_frc_timer_cb, s);
 
-    s->apb_freq = 80000000;
+    s->apb_freq = 40000000; /* reset APB (XTAL); esp32_clk_update moves it when the PLL comes on */
     s->count_mask = UINT32_MAX;
     s->has_alarm = true;
 }

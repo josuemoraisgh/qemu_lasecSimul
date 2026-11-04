@@ -20,6 +20,7 @@
 #include "hw/boards.h"
 #include "hw/misc/esp32_reg.h"
 #include "hw/misc/esp32_dport.h"
+#include "hw/misc/esp32_twai.h"
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "hw/misc/esp32_flash_enc.h"
@@ -311,6 +312,9 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
         s->perip_clk_en_reg = value;
         break;
     case A_DPORT_PERIP_RST_EN:
+        /* TWAI_RST (bit 19) rising: the peripheral reset ESP-IDF pulses at install and in its TWAI errata
+         * workarounds. Before the register changes: the reset may replay this store (vNext-B). */
+        if ((value & BIT(19)) && !(s->perip_rst_en_reg & BIT(19))) esp32_twai_peripheral_reset();
         s->perip_rst_en_reg = value;
         break;
     case A_DPORT_WIFI_CLK_EN:
@@ -869,6 +873,9 @@ static void esp32_dport_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     memory_region_init_io(&s->iomem, obj, &esp32_dport_ops, s,
                           TYPE_ESP32_DPORT, ESP32_DPORT_SIZE);
+    /* The TWAI peripheral reset (PERIP_RST_EN) reaches the Core through writeReg(), which may replay the
+     * guest store (vNext-B backpressure) -- same as hw/misc/esp32_twai.c. */
+    s->iomem.disable_reentrancy_guard = true;
     sysbus_init_mmio(sbd, &s->iomem);
 
     for (int i = 0; i < ESP32_CPU_COUNT; ++i) {

@@ -53,6 +53,17 @@ uint64_t lasec_tcg_tb_gen_count(bool one_shot, uint64_t *last_one_shot_pc);
 VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value);
 uint64_t vnext_b_gpio_read(uint64_t address);
 uint64_t vnext_b_register_read(uint64_t address);
+/* MMIO read of something the Core already produced but QEMU has not received yet: sync now and replay. */
+void vnext_b_lockstep_sync_barrier(void);
+/* Voltage on an ADC pad (0..7 = ADC1_CH0..7, 8..17 = ADC2_CH0..9) in tenths of mV, from the snapshot. */
+uint32_t vnext_b_adc_pad_tenths_mv(unsigned pad);
+/* Counter of PCNT unit 0..7 (signed 16 bits), from the snapshot. */
+int32_t vnext_b_pcnt_count(unsigned unit);
+/* MCPWM TIMERn_STATUS of timer unit * 3 + n, from the snapshot. */
+uint32_t vnext_b_mcpwm_timer_status(unsigned index);
+/* TWAI controller state from the snapshot: SR bits TBS..BS | TEC << 8 | REC << 16 (0x3C without vNext-B:
+ * waiting for bus-free, there is no bus). */
+uint32_t vnext_b_twai_state(void);
 bool vnext_b_i2c_submit(uint32_t bus, uint32_t flags, uint64_t period_ns,
                         const uint8_t *tx, uint32_t tx_len, uint32_t rx_len);
 uint64_t vnext_b_diag_lane0_exhaustion_count(void);

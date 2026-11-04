@@ -651,11 +651,6 @@ int uart_can_receive(void *opaque)
     return fifo8_num_free(&s->rx_fifo);
 }
 
-static void uart_event(void *opaque, QEMUChrEvent event)
-{
-    /* TODO: handle UART break */
-}
-
 static void uart_tx_timer_cb(void* opaque)
 {
     ESP32UARTState *s = ESP32_UART(opaque);
@@ -751,7 +746,7 @@ static void esp32_uart_realize(DeviceState *dev, Error **errp)
     //ESP32UARTState *s = ESP32_UART(dev);
     //s->id = uart_num++;
     //qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive,
-    //                         uart_event, NULL, s, g_main_context_default_l, true);
+    //                         NULL, NULL, s, g_main_context_default_l, true);
 }
 
 

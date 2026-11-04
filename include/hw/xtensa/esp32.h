@@ -13,6 +13,9 @@
 #include "hw/misc/esp32_sha.h"
 #include "hw/misc/esp32_aes.h"
 #include "hw/misc/esp32_ledc.h"
+#include "hw/misc/esp32_pcnt.h"
+#include "hw/misc/esp32_mcpwm.h"
+#include "hw/misc/esp32_twai.h"
 #include "hw/misc/esp32_rsa.h"
 #include "hw/timer/esp32_frc_timer.h"
 #include "hw/timer/esp32_timg.h"
@@ -53,6 +56,9 @@ typedef struct Esp32SocState {
     Esp32AesState aes;
     Esp32RsaState rsa;
     Esp32LEDCState ledc;
+    Esp32PcntState pcnt;
+    Esp32McpwmState mcpwm[2];
+    Esp32TwaiState twai;
     Esp32EfuseState efuse;
     ESPRgbState rgb;
     Esp32AnaState ana;

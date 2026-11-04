@@ -35,6 +35,9 @@ typedef struct Esp32IntMatrixState {
     qemu_irq *outputs[ESP32_CPU_COUNT];
     uint8_t irq_map[ESP32_CPU_COUNT][ESP32_INT_MATRIX_INPUTS];
     uint8_t irq_raw[ESP32_INT_MATRIX_INPUTS];
+    /* Level driven on each CPU interrupt input (bit n = CPU interrupt n), see
+     * esp32_intmatrix_update_line(). */
+    uint32_t line_level[ESP32_CPU_COUNT];
     /* properties */
     XtensaCPU *cpu[ESP32_CPU_COUNT];
 } Esp32IntMatrixState;

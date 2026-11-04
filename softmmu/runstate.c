@@ -739,7 +739,6 @@ int qemu_main_loop(void)
          * Use the same precise, BQL-free idle wait as the legacy transport; the Core's
          * response still wakes the loop through its wait object. */
         if (vnext_b_active()) {
-            extern bool main_loop_precise_idle_can_block;
             main_loop_precise_idle_can_block = true;
             while (!main_loop_should_exit(&status)) {
                 main_loop_timeout(1000);
