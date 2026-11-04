@@ -325,8 +325,10 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
         if (uart_trace(s))
             fprintf(stderr, "[UART] clkdiv=%u apb=%u use_apb=%u bit_ns=%u now=%" PRIu64 "\n", clkdiv,
                     esp32_soc_get_apb_freq(), s->use_apb, bit_ns, getQemu_ns());
-        /* The Core takes the bit time in ns. First: it may replay this store. */
+        /* The Core takes the bit time in ns, and the divider itself (0xF10) to follow an APB change the
+         * way esp32_uart_apb_changed does here. First: it may replay this store. */
         if( bit_ns != s->bit_ns ) writeReg( s->iomem.addr + A_UART_CLKDIV, bit_ns );
+        if( clkdiv != s->clkdiv ) writeReg( s->iomem.addr + 0xF10, clkdiv );
         s->reg[addr / 4] = value;
         s->clkdiv = clkdiv;
         s->baud_rate = baud_rate;
@@ -438,6 +440,19 @@ void uart_receive(void *opaque, const uint8_t *buf, int size)
     printf("uart_receive");
     esp32_uart_set_rx_timeout(s);
     esp32_uart_update_irq(s);
+}
+
+/* APB_CLK changed (esp32_clk_update): a UART on APB (TICK_REF_ALWAYS_ON) runs at the new rate from the next
+ * frame, as on the chip -- ESP-IDF and Arduino set the divider again themselves when they mean to keep the
+ * baud rate. The Core's adapter computes the same bit time from the divider (0xF10) and the APB it is told. */
+void esp32_uart_apb_changed(void)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        ESP32UARTState *s = vnext_uart_instances[i];
+        if (!s || !s->use_apb) continue;
+        s->baud_rate = uart_baud(s->clkdiv, true);
+        s->bit_ns = 1e9 / s->baud_rate;
+    }
 }
 
 /* The byte goes to the FIFO even with a parity or frame error, as on the ESP32 (it has no ERR_WR_MASK); the

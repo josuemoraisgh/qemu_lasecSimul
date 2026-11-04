@@ -106,6 +106,8 @@ void esp32_i2c_vnext_credit_available(void);
  * [7:0] byte, [11:8] event (1 byte received, 2 addressed, 3 STOP, 4 a TX FIFO byte went out), bit 12 the
  * address byte's R/W, [15:13] the main state machine's last state at the STOP. */
 void esp32_i2c_vnext_slave(uint32_t bus, uint64_t value);
+/* APB_CLK changed: the SCL period follows it (esp32_clk_update). */
+void esp32_i2c_apb_changed(void);
 
 
 REG32(I2C_CTR, 0x04);

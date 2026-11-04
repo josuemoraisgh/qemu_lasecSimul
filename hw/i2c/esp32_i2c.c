@@ -876,18 +876,30 @@ static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
     return res;
 }
 
+/* The SCL period: LOW_PERIOD + 1 + HIGH_PERIOD + 7 cycles of APB_CLK. The Core gets the period and the
+ * cycles ([63:32]) to follow an APB change (esp32_i2c_apb_changed). First: it may replay this store -- the
+ * period was stored before, and a replayed store never sent it. */
+static uint64_t esp32_i2c_cycles( Esp32I2CState* s )
+{
+    return (uint64_t)s->low_period_reg + 1 + s->high_period_reg + 7;
+}
+
 static void esp32_i2c_updt_frequency( Esp32I2CState* s )
 {
-    uint64_t fAPB = esp32_soc_get_apb_freq();
-    uint64_t period_ns = s->low_period_reg+1 + s->high_period_reg+7;
-    period_ns = period_ns*1000000000/fAPB;
-    //uint32_t fSCL = fAPB / (s->low_period_reg + s->high_period_reg );
-
+    const uint64_t fAPB = esp32_soc_get_apb_freq();
+    const uint64_t cycles = esp32_i2c_cycles( s );
+    const uint64_t period_ns = cycles*1000000000/fAPB;
     if( s->period_ns == period_ns ) return;
+    writeReg( s->iomem.addr+A_I2C_LOW_PERIOD, period_ns | (cycles << 32) );
     s->period_ns = period_ns;
+}
 
-    //printf("Qemu: esp32_i2c_updt_frequency: %i %lu, using %s %lu MHz\n", (s->low_period_reg + s->high_period_reg ), period_ns, "APB Clock", fAPB/1000000 );  fflush( stdout );
-    writeReg( s->iomem.addr+A_I2C_LOW_PERIOD, period_ns );
+void esp32_i2c_apb_changed(void)
+{
+    const uint64_t fAPB = esp32_soc_get_apb_freq();
+    for (unsigned i = 0; i < 2 && fAPB; ++i) {
+        if (vnext_i2c_instances[i]) vnext_i2c_instances[i]->period_ns = esp32_i2c_cycles( vnext_i2c_instances[i] )*1000000000/fAPB;
+    }
 }
 
 static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)

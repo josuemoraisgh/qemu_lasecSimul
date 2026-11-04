@@ -35,8 +35,12 @@ REG32(APBCTRL_DATE, 0x7c)
 typedef struct Esp32ApbCtrlState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
+    qemu_irq clk_update;    /* "clk-update": SYSCLK_CONF changed the CPU/APB divider (esp32_clk_update) */
     uint32_t regs[ESP32_APBCTRL_REGS];
 } Esp32ApbCtrlState;
+
+/* SYSCLK_CONF.PRE_DIV_CNT: CPU_CLK = XTAL (or RC_FAST) / (PRE_DIV_CNT + 1), and APB_CLK with it. */
+uint32_t esp32_apbctrl_pre_div(void);
 
 /* The SAR ADC digital controller as I2S0's ADC mode reads it: DATA_TO_I2S, the unit (SAR_SEL), the
  * pattern table of that unit (each entry: channel [7:4], bit width [3:2], attenuation [1:0]) and its

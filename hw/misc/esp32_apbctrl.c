@@ -9,7 +9,9 @@
 #include "qemu/osdep.h"
 #include "hw/hw.h"
 #include "hw/sysbus.h"
+#include "hw/irq.h"
 #include "hw/misc/esp32_apbctrl.h"
+#include "hw/misc/esp32_rtc_cntl.h"
 
 static Esp32ApbCtrlState *esp32_apbctrl_device;
 
@@ -31,6 +33,11 @@ void esp32_apbctrl_saradc(Esp32SaradcDig *out)
     for (unsigned i = 0; i < 16; ++i) out->pattern[i] = (s->regs[tab + i / 4] >> (24 - 8 * (i % 4))) & 0xFF;
 }
 
+uint32_t esp32_apbctrl_pre_div(void)
+{
+    return esp32_apbctrl_device ? FIELD_EX32(esp32_apbctrl_device->regs[R_APBCTRL_SYSCLK_CONF], APBCTRL_SYSCLK_CONF, PRE_DIV_CNT) : 0;
+}
+
 static uint64_t esp32_apbctrl_read(void *opaque, hwaddr addr, unsigned int size)
 {
     Esp32ApbCtrlState *s = ESP32_APBCTRL(opaque);
@@ -41,7 +48,11 @@ static void esp32_apbctrl_write(void *opaque, hwaddr addr, uint64_t value, unsig
 {
     Esp32ApbCtrlState *s = ESP32_APBCTRL(opaque);
     if (addr / 4 >= ESP32_APBCTRL_REGS || addr == A_APBCTRL_DATE) return;
+    const uint32_t old = s->regs[addr / 4];
     s->regs[addr / 4] = value;
+    if (addr == A_APBCTRL_SYSCLK_CONF && FIELD_EX32(old ^ (uint32_t)value, APBCTRL_SYSCLK_CONF, PRE_DIV_CNT)) {
+        qemu_irq_pulse(s->clk_update); /* rtc_clk_cpu_freq_to_xtal(): the divider of XTAL/RC_FAST */
+    }
 }
 
 static const MemoryRegionOps esp32_apbctrl_ops = {
@@ -75,6 +86,7 @@ static void esp32_apbctrl_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     memory_region_init_io(&s->iomem, obj, &esp32_apbctrl_ops, s, TYPE_ESP32_APBCTRL, 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
     esp32_apbctrl_device = s;
 }
 

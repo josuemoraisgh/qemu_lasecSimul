@@ -24,6 +24,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/xtensa/esp32.h"
+#include "hw/misc/esp32_ana.h"
 #include "hw/xtensa/esp32_clk.h"
 #include "hw/misc/ssi_psram.h"
 #include "hw/misc/esp32_wifi.h"
@@ -500,6 +501,21 @@ void esp32_cache_gate_changed(int core_id)
     }
 }
 
+/* The APB frequency the Core's adapter uses; retried while the lane is full (only outside a vCPU). */
+static void esp32_apb_report_timer_cb( void *opaque )
+{
+    Esp32SocState *s = ESP32_SOC(opaque);
+    if( s->apb_report_pending && writeReg( 0x3FF48FF8, s->apb_report_hz ) == VNEXT_PUBLISHED ) s->apb_report_pending = false;
+    if( s->apb_report_pending ) timer_mod_ns( &s->apb_report_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000 );
+}
+
+static void esp32_apb_report( Esp32SocState *s, uint32_t hz )
+{
+    s->apb_report_hz = hz;
+    s->apb_report_pending = writeReg( 0x3FF48FF8, hz ) != VNEXT_PUBLISHED;
+    if( s->apb_report_pending ) timer_mod_ns( &s->apb_report_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000 );
+}
+
 static void esp32_clk_update( void* opaque, int n, int level )
 {
     //printf("Qemu: esp32_clk_update\n"); fflush( stdout );
@@ -525,8 +541,19 @@ static void esp32_clk_update( void* opaque, int n, int level )
         new_apb_clk_freq = s->rtc_cntl.pll_apb_freq;
         new_cpu_clk_freq =
             cpu_clk_mul[s->dport.cpuperiod_sel] * new_apb_clk_freq;
+    } else if( s->rtc_cntl.soc_clk == ESP32_SOC_CLK_APLL ) {
+        /* APLL: CPUPERIOD_SEL 0 = APLL / 4, 1 = APLL / 2; APB = CPU / 2 (ESP32 TRM, CPU clock) */
+        uint32_t sdm = 0, o_div = 0;
+        esp32_ana_apll(&sdm, &o_div);
+        const uint64_t apll = (uint64_t)s->rtc_cntl.xtal_apb_freq * sdm / 65536 / (2 * (o_div + 2));
+        if (!apll || s->dport.cpuperiod_sel > 1) return;
+        new_cpu_clk_freq = (uint32_t)(apll / (s->dport.cpuperiod_sel ? 2 : 4));
+        new_apb_clk_freq = new_cpu_clk_freq / 2;
     } else {
-        new_apb_clk_freq = s->rtc_cntl.xtal_apb_freq;
+        /* XTAL or RC_FAST (8 MHz, as esp32_timg models it), divided by SYSCLK_CONF.PRE_DIV_CNT + 1: the
+         * 40/20/10 MHz of setCpuFrequencyMhz() below 80. The divider was ignored. */
+        const uint32_t src = s->rtc_cntl.soc_clk == ESP32_SOC_CLK_8M ? 8000000u : s->rtc_cntl.xtal_apb_freq;
+        new_apb_clk_freq = src / (esp32_apbctrl_pre_div() + 1);
         new_cpu_clk_freq = new_apb_clk_freq;
     }
     /* Only a real change reaches the clock consumers. The SoC starts on the reset clock (XTAL, see
@@ -534,8 +561,14 @@ static void esp32_clk_update( void* opaque, int n, int level )
      * timer and vCPU machinery may be touched -- changes nothing here; a later RTC reset after the
      * PLL was on does move CPU and APB back to XTAL. */
     if( new_apb_clk_freq == s->apb_clk_freq && new_cpu_clk_freq == s->cpu_clk_freq ) return;
+    /* The Core's peripherals on APB_CLK (LEDC, the PCNT filter, MCPWM capture, TWAI, the UART and I2C bit
+     * times) take the new frequency from here (adapter Soc module, 0x3FF48FF8). First: from a guest store it
+     * may replay it; outside a vCPU (a reset) a full lane is retried by the timer. */
+    if( new_apb_clk_freq != s->apb_clk_freq ) esp32_apb_report( s, new_apb_clk_freq );
     s->apb_clk_freq = new_apb_clk_freq;
     s->cpu_clk_freq = new_cpu_clk_freq;
+    esp32_uart_apb_changed();
+    esp32_i2c_apb_changed();
     for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
         qdev_prop_set_int32( DEVICE(&s->frc_timer[i]), "apb_freq", s->apb_clk_freq );
     }
@@ -764,6 +797,8 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_periph_device( sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
     /* RTC_CNTL interrupt (RTC_CNTL_INT_*: sleep, timer, touch, brownout) was not wired. */
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->rtc_cntl), 0, qdev_get_gpio_in(intmatrix_dev, ETS_RTC_CORE_INTR_SOURCE));
+    qdev_connect_gpio_out_named( DEVICE(&s->apbctrl), ESP32_RTC_CLK_UPDATE_GPIO, 0, qdev_get_gpio_in_named( dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
+    timer_init_ns( &s->apb_report_timer, QEMU_CLOCK_VIRTUAL, esp32_apb_report_timer_cb, s );
     /* RTC IO MUX was an unimplemented stub: the ext0 wakeup pin, RTC_GPIO_IN, the DAC and touch pads. */
     qdev_realize( DEVICE(&s->rtcio), &s->rtc_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->rtcio, DR_REG_RTCIO_BASE);

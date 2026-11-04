@@ -64,6 +64,9 @@ typedef struct Esp32SocState {
     Esp32TwaiState twai;
     Esp32I2sState i2s[2];
     Esp32ApbCtrlState apbctrl;
+    QEMUTimer apb_report_timer;
+    uint32_t apb_report_hz;
+    bool apb_report_pending;
     Esp32RtcIoState rtcio;
     Esp32EfuseState efuse;
     ESPRgbState rgb;

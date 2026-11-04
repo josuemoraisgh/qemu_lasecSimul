@@ -157,3 +157,5 @@ void esp32_uart_update_irq(ESP32UARTState *s);
 #define ESP32_UART_RX_FRAME_ERR  2u
 #define ESP32_UART_RX_BREAK      4u
 void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte, uint8_t errors);
+/* APB_CLK changed: the UARTs on APB take the new bit time (esp32_clk_update). */
+void esp32_uart_apb_changed(void);
