@@ -19,6 +19,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/gpio/esp32_gpio.h"
+#include "hw/misc/esp32_rtc_cntl.h"
 
 #include "../softmmu/simuliface.h"
 #include "../softmmu/vnext_b.h"
@@ -121,6 +122,22 @@ void esp32_gpio_vnext_bind( Esp32GpioState *s )
     vnext_gpio_instance = s;
 }
 
+/* Light-sleep GPIO wakeup (esp_sleep_enable_gpio_wakeup + gpio_wakeup_enable): a pin with
+ * GPIO_PINn_REG.WAKEUP_ENABLE (bit 10) whose pad is at its INT_TYPE level (low or high). */
+#define GPIO_PIN_WAKEUP_ENABLE (1u << 10)
+bool esp32_gpio_wakeup_pending( void )
+{
+    if( !vnext_gpio_instance ) return false;
+    for( int pin = 0; pin < 40; ++pin ){
+        const uint32_t conf = vnext_gpio_instance->gpio_pin[pin];
+        if( !(conf & GPIO_PIN_WAKEUP_ENABLE) ) continue;
+        const int type = GPIO_PIN_INT_TYPE( conf );
+        const bool level = gpio_pin_level( vnext_gpio_instance, pin );
+        if( (type == GPIO_INT_LOW_LEVEL && !level) || (type == GPIO_INT_HIGH_LEVEL && level) ) return true;
+    }
+    return false;
+}
+
 bool esp32_gpio_vnext_irq_armed( void )
 {
     if( !vnext_gpio_instance ) return false;
@@ -138,6 +155,8 @@ void esp32_gpio_vnext_input( uint64_t address, uint64_t value )
     if( !vnext_gpio_instance ) return;
     if( address == GPIO_OFFSET + 0x3C )      esp32_gpio_set_input( vnext_gpio_instance, 0, (uint32_t)value );
     else if( address == GPIO_OFFSET + 0x40 ) esp32_gpio_set_input( vnext_gpio_instance, 1, (uint32_t)value );
+    /* A sleeping chip may wake on this pad (ext0/ext1, RTC_CNTL). */
+    esp32_rtc_cntl_pads_changed();
 }
 
 static uint64_t esp32_gpio_read( void *opaque, hwaddr addr, unsigned int size )

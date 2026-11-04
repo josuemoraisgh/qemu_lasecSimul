@@ -100,6 +100,12 @@ typedef struct Esp32TimgState {
     bool flash_boot_mode;
     bool wdt_en_at_reset;
     bool wdt_disable;
+    /* Deep sleep turned the digital domain off (esp32_timg_dig_power_down): the watchdog does not count
+     * until the wake reset brings the group back from reset. */
+    bool dig_powered_down;
+    /* Light sleep gates the APB clock (esp32_timg_clock_gate): the timers and the watchdog hold their
+     * counts and alarms until it comes back. */
+    bool clock_gated;
     /** Fator de dilatação do Interrupt WDT (TIMER_GROUP1) no modo MTTCG em tempo real.
      * O relógio virtual desse modo segue o host, enquanto as vCPUs emuladas não executam
      * instruções na velocidade do silício; sem compensação, seções críticas legítimas de poucos
@@ -125,6 +131,10 @@ typedef struct Esp32TimgState {
 } Esp32TimgState;
 
 void esp32_timg_transport_pause(unsigned cpu_index, bool active);
+/* Deep sleep entry: the timer group loses power with the digital domain; its reset clears this. */
+void esp32_timg_dig_power_down(Esp32TimgState *s);
+/* Light sleep: no APB clock between gated and ungated, so nothing in the group counts. */
+void esp32_timg_clock_gate(Esp32TimgState *s, bool gated);
 
 
 #define ESP32_TIMG_WDT_CPU_RESET_GPIO   "mwdt-cpu-reset"

@@ -141,6 +141,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
   'esp32_pcnt.c',
   'esp32_mcpwm.c',
   'esp32_twai.c',
+  'esp32_rtcio.c',
   'esp32_flash_enc.c',
   'ssi_psram.c',
   'esp32_sens.c',

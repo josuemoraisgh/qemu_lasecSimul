@@ -20,7 +20,6 @@
 #include "hw/boards.h"
 #include "hw/misc/esp32_reg.h"
 #include "hw/misc/esp32_dport.h"
-#include "hw/misc/esp32_twai.h"
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "hw/misc/esp32_flash_enc.h"
@@ -37,6 +36,7 @@
  * declared by hw/core/cpu.h (included above), which esp32_dport.c already includes and which has
  * no target-specific dependency. */
 #include "../softmmu/vnext_b.h"
+#include "../softmmu/simuliface.h"
 
 #define ESP32_DPORT_SIZE        (DR_REG_DPORT_APB_BASE - DR_REG_DPORT_BASE)
 
@@ -311,12 +311,22 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
     case A_DPORT_PERIP_CLK_EN:
         s->perip_clk_en_reg = value;
         break;
-    case A_DPORT_PERIP_RST_EN:
-        /* TWAI_RST (bit 19) rising: the peripheral reset ESP-IDF pulses at install and in its TWAI errata
-         * workarounds. Before the register changes: the reset may replay this store (vNext-B). */
-        if ((value & BIT(19)) && !(s->perip_rst_en_reg & BIT(19))) esp32_twai_peripheral_reset();
+    case A_DPORT_PERIP_RST_EN: {
+        /* A peripheral is held in reset while its bit is 1: ESP-IDF pulses it in periph_module_reset()
+         * (RMT, UART1/2, TWAI at install), esp_restart() pulses TIMERS/SPI01/UARTs and the startup holds the
+         * unused ones until periph_module_enable(). The Core's engines for the pads (adapter module at this
+         * address) first, as it may replay this store (vNext-B); then the lines, whose edges reset the
+         * devices (hw/xtensa/esp32.c). */
+        const uint32_t changed = (uint32_t)value ^ s->perip_rst_en_reg;
+        if (changed) {
+            writeReg(DR_REG_DPORT_BASE + A_DPORT_PERIP_RST_EN, value);
+            for (int bit = 0; bit < 32; ++bit) {
+                if (changed & BIT(bit)) qemu_set_irq(s->perip_rst[bit], (value >> bit) & 1);
+            }
+        }
         s->perip_rst_en_reg = value;
         break;
+    }
     case A_DPORT_WIFI_CLK_EN:
         s->wifi_clk_en_reg = value;
         break;
@@ -873,8 +883,8 @@ static void esp32_dport_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     memory_region_init_io(&s->iomem, obj, &esp32_dport_ops, s,
                           TYPE_ESP32_DPORT, ESP32_DPORT_SIZE);
-    /* The TWAI peripheral reset (PERIP_RST_EN) reaches the Core through writeReg(), which may replay the
-     * guest store (vNext-B backpressure) -- same as hw/misc/esp32_twai.c. */
+    /* The peripheral resets (PERIP_RST_EN) reach the Core through writeReg(), which may replay the guest
+     * store (vNext-B backpressure) -- same as hw/misc/esp32_twai.c. */
     s->iomem.disable_reentrancy_guard = true;
     sysbus_init_mmio(sbd, &s->iomem);
 
@@ -896,6 +906,7 @@ static void esp32_dport_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(sbd), &s->cache_ill_irq, ESP32_DPORT_CACHE_ILL_IRQ_GPIO, 1);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_enc_en_gpio, ESP32_DPORT_FLASH_ENC_EN_GPIO, 1);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_dec_en_gpio, ESP32_DPORT_FLASH_DEC_EN_GPIO, 1);
+    qdev_init_gpio_out_named(DEVICE(sbd), s->perip_rst, ESP32_DPORT_PERIP_RST_GPIO, 32);
 }
 
 

@@ -55,6 +55,8 @@ uint64_t vnext_b_gpio_read(uint64_t address);
 uint64_t vnext_b_register_read(uint64_t address);
 /* MMIO read of something the Core already produced but QEMU has not received yet: sync now and replay. */
 void vnext_b_lockstep_sync_barrier(void);
+/* A device timer needs what the Core produced up to now: hold the vCPUs at this instant until it caught up. */
+void vnext_b_lockstep_hold_now(void);
 /* Voltage on an ADC pad (0..7 = ADC1_CH0..7, 8..17 = ADC2_CH0..9) in tenths of mV, from the snapshot. */
 uint32_t vnext_b_adc_pad_tenths_mv(unsigned pad);
 /* Counter of PCNT unit 0..7 (signed 16 bits), from the snapshot. */
@@ -70,8 +72,8 @@ uint64_t vnext_b_diag_lane0_exhaustion_count(void);
 uint64_t vnext_b_diag_lane0_last_exhaustion_virtual_ns(void);
 /* True once lane 0 has credit again after a non-vCPU producer observed VNEXT_WOULD_BLOCK there
  * (LASECSIMUL_VNEXT_B_LANE_DEPTH-friendly: works at any configured depth). A backlogged producer
- * (e.g. ESP32 UART's TX BH) may poll this from its own retry entry point in addition to being
- * notified via esp32_uart_vnext_credit_available(); it is cheap (one load, no lock). */
+ * (e.g. the ESP32 I2C continuation timer) may poll this from its own retry entry point in addition to
+ * being notified via esp32_i2c_vnext_credit_available(); it is cheap (one load, no lock). */
 bool vnext_b_lane_has_credit(uint32_t lane);
 void vnext_b_note_nonvcpu_backlog(uint32_t lane);
 

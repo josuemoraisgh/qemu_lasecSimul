@@ -326,6 +326,8 @@ static void esp32_timg_wdt_reset(Esp32TimgWdtState* ws)
 static void esp32_timg_reset(DeviceState *dev)
 {
     Esp32TimgState *s = ESP32_TIMG(dev);
+    s->dig_powered_down = false;
+    s->clock_gated = false;
     qatomic_set(&s->transport_pause_active, false);
     qatomic_set(&s->transport_pause_pending, false);
     qatomic_set(&s->transport_pause_start_host_ns, 0);
@@ -351,7 +353,26 @@ static void esp32_timg_set_apb_freq(Object *obj, Visitor *v,
                                   Error **errp)
 {
     Esp32TimgState *s = ESP32_TIMG(opaque);
-    visit_type_uint32(v, name, &s->apb_freq_hz, errp);
+    uint32_t freq;
+    if (!visit_type_uint32(v, name, &freq, errp) || freq == s->apb_freq_hz) {
+        return;
+    }
+    /* A new APB clock (the CPU going to XTAL and back, around a light sleep or a frequency change) changes
+     * the rate from now on: the counts up to here stay at the old one. Without this every counter jumped,
+     * as the whole time since its base was recounted at the new rate. */
+    const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    Esp32TimgTimerState *timers[] = { &s->t0, &s->t1, &s->lact };
+    for (int i = 0; i < ARRAY_SIZE(timers); i++) {
+        qemu_mutex_lock(&timers[i]->latch_lock);
+        timers[i]->count_base = esp32_timg_timer_get_count(timers[i], now);
+        timers[i]->ns_base = now;
+        qemu_mutex_unlock(&timers[i]->latch_lock);
+    }
+    s->wdt.count_base = esp32_timg_wdt_get_count(&s->wdt, now);
+    s->wdt.ns_base = now;
+    s->apb_freq_hz = freq;
+    for (int i = 0; i < ARRAY_SIZE(timers); i++) esp32_timg_timer_update_alarm(timers[i], now);
+    esp32_timg_wdt_arm(&s->wdt, now);
     TIMG_DEBUG_LOG("%s: TG%d apb_freq_hz=%d\n", __func__, s->id, s->apb_freq_hz);
 }
 
@@ -434,7 +455,7 @@ static int esp32_timg_timer_direction(Esp32TimgTimerState *s)
 
 static uint64_t esp32_timg_timer_get_count(Esp32TimgTimerState *s, uint64_t ns_now)
 {
-    if (!s->en) {
+    if (!s->en || s->parent->clock_gated) {
         return s->count_base;
     }
     uint64_t ns_from_base = ns_now - s->ns_base;
@@ -507,7 +528,7 @@ static void esp32_timg_timer_reload(Esp32TimgTimerState *ts, uint64_t ns_now)
 
 static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_now)
 {
-    if (!ts->en || !ts->alarm) {
+    if (!ts->en || !ts->alarm || ts->parent->clock_gated) {
         timer_del(&ts->alarm_timer);
         return;
     }
@@ -535,7 +556,7 @@ static bool esp32_timg_wdt_protected(Esp32TimgWdtState *ws)
 
 static uint64_t esp32_timg_wdt_get_count(Esp32TimgWdtState *ws, uint64_t ns_now)
 {
-    if (!ws->en) {
+    if (!ws->en || ws->parent->clock_gated) {
         return ws->count_base;
     }
     /* E114 (EVIDENCE.md, 2026-09-04): defensive backstop, NOT the fix -- see
@@ -601,7 +622,8 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
 {
     timer_del(&ws->stage_timer);
 
-    if (ws->parent->wdt_disable || !(ws->en || (ws->flashboot_en && ws->parent->flash_boot_mode))) {
+    if (ws->parent->wdt_disable || ws->parent->dig_powered_down || ws->parent->clock_gated ||
+        !(ws->en || (ws->flashboot_en && ws->parent->flash_boot_mode))) {
         return;
     }
 
@@ -714,6 +736,34 @@ void esp32_timg_transport_pause(unsigned cpu_index, bool active)
     }
     qatomic_set(&s->transport_pause_pending, true);
     qemu_bh_schedule(s->transport_pause_bh);
+}
+
+void esp32_timg_dig_power_down(Esp32TimgState *s)
+{
+    s->dig_powered_down = true;
+    timer_del(&s->wdt.stage_timer);
+}
+
+/* Each counter is count_base + the time since ns_base: latching the count at the gate and restarting the
+ * time base at the ungate leaves out exactly the gated interval; the alarms and the watchdog stage are
+ * re-armed from the held counts. */
+void esp32_timg_clock_gate(Esp32TimgState *s, bool gated)
+{
+    if (s->clock_gated == gated) return;
+    const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    Esp32TimgTimerState *timers[] = { &s->t0, &s->t1, &s->lact };
+    for (int i = 0; i < ARRAY_SIZE(timers); i++) {
+        Esp32TimgTimerState *ts = timers[i];
+        qemu_mutex_lock(&ts->latch_lock);
+        ts->count_base = esp32_timg_timer_get_count(ts, now);
+        ts->ns_base = now;
+        qemu_mutex_unlock(&ts->latch_lock);
+    }
+    s->wdt.count_base = esp32_timg_wdt_get_count(&s->wdt, now);
+    s->wdt.ns_base = now;
+    s->clock_gated = gated;
+    for (int i = 0; i < ARRAY_SIZE(timers); i++) esp32_timg_timer_update_alarm(timers[i], now);
+    esp32_timg_wdt_arm(&s->wdt, now); /* gated: only stops the stage timer */
 }
 
 static void esp32_timg_wdt_cb(void *opaque)

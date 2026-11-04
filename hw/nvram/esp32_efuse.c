@@ -237,7 +237,13 @@ static void esp32_efuse_update_irq(Esp32EfuseState *s)
 static void esp32_efuse_op_timer_start(Esp32EfuseState *s, uint32_t command)
 {
     int64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t interval_ns = 100000000; /* 100 ms; TODO: derive from EFUSE_CLK / validated ESP32 timing source. */
+    /* A read loads the 31 eFuse words into the registers; each access is a few APB cycles of setup, read
+     * pulse and hold (the eFuse-Read Timing table of the controller: TSUR_A 2, TRD 4, THR_A 2 at 80 MHz),
+     * so the whole read is microseconds. With 100 ms the chip spent 300 ms in the ROM before its first
+     * print (the reset's read and the two of _reload_efuses_and_check), and after a core reset, still on
+     * the PLL (APB 80 MHz), the 325 ms flash-boot watchdog of TG0 fired inside the 2nd-stage bootloader.
+     * Programming keeps the old placeholder (no boot path burns eFuses). TODO: derive it from EFUSE_CLK. */
+    int64_t interval_ns = command == EFUSE_READ ? 10000 : 100000000;
     int64_t deadline_ns = ns_now + interval_ns;
     s->cmd_reg = command;
     esp32_efuse_operation_begin(&s->operation, command, deadline_ns);

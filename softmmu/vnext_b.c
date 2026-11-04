@@ -35,7 +35,7 @@ typedef struct VnextRegion { uint64_t offset, bytes; uint32_t stride, count; } V
 typedef struct VnextEndpoint { uint32_t id, kind; uint64_t q2c, c2a, snapshot; uint32_t depth, stride, limit, reserved; } VnextEndpoint;
 typedef struct VnextLane { VnextRegion metadata, events; uint32_t depth, stride; } VnextLane;
 /* data: GPIO_IN [0,8), GPIO_IN1 [8,16), ADC pad voltages [16,52), PCNT counters [56,72), MCPWM timer
- * status [72,96), TWAI SR/TEC/REC [96,99) -- byte-identical to lasec_at_snapshot (LASEC_AT_SNAPSHOT_BYTES). */
+ * status [72,96), TWAI SR/TEC/REC [96,99), Core interrupt armed [100] -- byte-identical to lasec_at_snapshot (LASEC_AT_SNAPSHOT_BYTES). */
 typedef struct VnextSnapshot { uint64_t publishSeq; uint8_t data[128]; } VnextSnapshot;
 typedef struct VnextResponse { uint64_t requestSeq, responseSeq; int32_t status; uint32_t bytes; uint8_t payload[64]; } VnextResponse;
 typedef struct VnextControl {
@@ -80,7 +80,7 @@ static bool vnext_provenance_checked;
 /* E147-G (EVIDENCE.md, 2026-09-10): H147-G -- vnext_block_producer_on_lane(lane, NULL)'s
  * immediate recheck of vnext_lane_credit() can observe credit that returned in the window
  * between the caller's WOULD_BLOCK classification and this call, and clears
- * vnext_lane_producer_backlog[lane] right there -- BEFORE the caller (e.g. uart_tx_effect_bh())
+ * vnext_lane_producer_backlog[lane] right there -- BEFORE the caller (then the UART TX BH)
  * has actually preserved its own pending work. If that happens, vnext_resume()'s sweep sees no
  * backlog for this lane on its next pass and never calls vnext_notify_lane_backlog_cleared(),
  * so the peripheral's own BH -- which does not reschedule itself by design -- never gets called
@@ -226,6 +226,14 @@ static bool vnext_lockstep_soft_address(uint64_t address) {
            (address >= UINT64_C(0x3FF6B018) && address < UINT64_C(0x3FF6B020)) ||
            address == UINT64_C(0x3FF6B034) || address == UINT64_C(0x3FF6B07C) ||
            (address >= UINT64_C(0x3FF6B040) && address < UINT64_C(0x3FF6B074));
+}
+/* An interrupt of a peripheral the Core models (PCNT, MCPWM, a GPIO it routes) is armed: snapshot byte 100,
+ * bit 0 (McuComponent::publishVnextBGpioInputsLocked). Then, as with an armed GPIO interrupt here, any edge
+ * a write produces may reach it through the circuit -- even a "soft" write must hold. */
+static bool vnext_core_irq_armed(void) {
+    if (!vnext_control) return false;
+    const VnextSnapshot *s = (const VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    return (s->data[100] & 1u) != 0;
 }
 static QEMUTimer *vnext_lockstep_timer;
 static uint64_t vnext_lockstep_sync_count;
@@ -531,17 +539,14 @@ void vnext_b_note_nonvcpu_backlog(uint32_t lane)
 
 /* E118 (EVIDENCE.md, 2026-09-05): dispatches to every peripheral that might have a non-vCPU
  * backlog on this lane. Lane 0 is the fixed landing lane for any current_cpu==NULL producer
- * (UART's TX BH, and rarely a mid-transaction I2C timer continuation), so more than one producer
- * can legitimately be waiting on the same lane; each hook below is a safe no-op when that
- * specific peripheral has nothing queued. */
+ * (a mid-transaction I2C timer continuation); the hook is a safe no-op when that peripheral has
+ * nothing queued. The UART TX no longer publishes from a BH: each byte goes to the Core from the
+ * guest store itself (hw/char/esp32_uart.c). */
 static void vnext_notify_lane_backlog_cleared(uint32_t lane) {
     if (lane == 0) {
-        esp32_uart_vnext_credit_available();
         /* E118-AUDIT (EVIDENCE.md, 2026-09-05): I2C's own current_cpu==NULL continuation (reached
-         * via esp32_i2c_event()'s timer, not synchronously from a guest write) also defaults to
-         * lane 0 and can be independently backlogged from UART -- see esp32_i2c.h's
-         * vnextContinuationBacklogged. Both hooks are safe no-ops when their peripheral has
-         * nothing queued. */
+         * via esp32_i2c_event()'s timer, not synchronously from a guest write) defaults to lane 0 --
+         * see esp32_i2c.h's vnextContinuationBacklogged. */
         esp32_i2c_vnext_credit_available();
     }
 }
@@ -550,10 +555,9 @@ static void vnext_notify_lane_backlog_cleared(uint32_t lane) {
 VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value) {
     if (!vnext_b_active()) return VNEXT_PUBLISHED;
     CPUState *cpu = vnext_exec_cpu();
-    /* UART TX effects are drained by a main-loop BH, where current_cpu is
-     * intentionally NULL.  They still belong to the fixed producer lane 0;
-     * use that lane's live CPU as the stop/resume owner instead of treating
-     * NULL as a resumable CPU. */
+    /* A bottom half or a peripheral timer has current_cpu NULL. It belongs to
+     * the fixed producer lane 0; use that lane's live CPU as the stop/resume
+     * owner instead of treating NULL as a resumable CPU. */
     const uint32_t lane = cpu ? cpu->cpu_index : 0;
     /* vnext_control->laneCount is already validated <= VNEXT_LANES at mapping-accept time
      * (vnext_validate_layout()), making this transitively safe -- but that invariant crosses
@@ -618,7 +622,7 @@ VnextPublishResult vnext_b_gpio_write(uint64_t address, uint64_t value) {
             /* Published during a hold (a bottom half, a peripheral timer): the release must wait
              * for the Core to see it too. */
             vnext_lockstep_request(event->timestamp);
-        } else if (esp32_gpio_vnext_irq_armed() || !vnext_lockstep_soft_address(address) ||
+        } else if (esp32_gpio_vnext_irq_armed() || vnext_core_irq_armed() || !vnext_lockstep_soft_address(address) ||
                    vnext_lane_credit(lane) <= 2) {
             /* The Core may answer at this very instant with something the guest sees without
              * reading GPIO_IN (an armed GPIO interrupt reached through the circuit, a peripheral
@@ -1110,6 +1114,14 @@ static void vnext_lockstep_horizon_cb(void *opaque) {
     vnext_lockstep_request(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
+/* A device timer (no vCPU context) needs what the Core produced up to this instant -- an SPI transaction
+ * whose last MISO bytes are still in the Core: hold the vCPUs here until the Core caught up; its C2A is
+ * consumed before the release, with the clock still at this instant. */
+void vnext_b_lockstep_hold_now(void) {
+    if (!vnext_lockstep || qatomic_read(&vnext_lockstep_holding)) return;
+    vnext_lockstep_request(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
 void vnext_b_lockstep_sync_poll(void) {
     if (!vnext_lockstep || qatomic_read(&vnext_lockstep_holding)) return;
     uint64_t earliest = 0;
@@ -1451,6 +1463,7 @@ int32_t vnext_b_pcnt_count(unsigned unit) { (void)unit; return 0; }
 uint32_t vnext_b_mcpwm_timer_status(unsigned index) { (void)index; return 0; }
 uint32_t vnext_b_twai_state(void) { return 0x3c; }
 void vnext_b_lockstep_sync_barrier(void) {}
+void vnext_b_lockstep_hold_now(void) {}
 bool vnext_b_lockstep_hold(void) { return false; }
 void vnext_b_lockstep_input_barrier(void) {}
 void vnext_b_lockstep_account_exec(int64_t host_ns) { (void)host_ns; }

@@ -16,6 +16,7 @@
 #include "hw/misc/esp32_pcnt.h"
 #include "hw/misc/esp32_mcpwm.h"
 #include "hw/misc/esp32_twai.h"
+#include "hw/misc/esp32_rtcio.h"
 #include "hw/misc/esp32_rsa.h"
 #include "hw/timer/esp32_frc_timer.h"
 #include "hw/timer/esp32_timg.h"
@@ -59,6 +60,7 @@ typedef struct Esp32SocState {
     Esp32PcntState pcnt;
     Esp32McpwmState mcpwm[2];
     Esp32TwaiState twai;
+    Esp32RtcIoState rtcio;
     Esp32EfuseState efuse;
     ESPRgbState rgb;
     Esp32AnaState ana;
@@ -88,6 +90,9 @@ typedef struct Esp32SocState {
 
     uint32_t apb_clk_freq;
     uint32_t cpu_clk_freq;
+    /* Light sleep has the CPU and APB clocks gated since dig_clock_gate_ns (esp32_dig_clock_gate). */
+    bool dig_clock_gated;
+    uint64_t dig_clock_gate_ns;
 
     /* [XTENSA-PC-SAMPLER] ver .spec 32.5.17 -- timer periodico (nao ligado a nenhum evento do guest)
      * que amostra o PC dos dois nucleos continuamente, pra determinar se um nucleo fica genuinamente

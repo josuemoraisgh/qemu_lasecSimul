@@ -160,7 +160,7 @@ uint64_t readReg( uint64_t addr );
  * prior behavior unchanged: a real vCPU caller never actually observes VNEXT_WOULD_BLOCK (see
  * vnext_b_gpio_write()), so ignoring the result there is exactly as safe as before. Callers that
  * CAN be invoked with current_cpu==NULL (a BH or timer callback) MUST check it -- see
- * esp32_uart.c's uart_tx_effect_bh() for the reference implementation. */
+ * hw/ssi/esp32_spi.c's esp32_spi_step() for the reference implementation. */
 VnextPublishResult writeReg( uint64_t addr, uint64_t value );
 void writeSimEvent( uint64_t addr, uint64_t value, uint64_t action );
 

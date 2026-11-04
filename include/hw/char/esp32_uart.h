@@ -77,32 +77,6 @@ REG32(UART_DATE, 0x78)
 #define UART_REG_CNT (R_UART_DATE + 1)
 
 
-/* [FIX] TG0WDT_SYS_RESET investigation (2026-08-28) -- CLKDIV/CONF0 Core notifications
- * (writeReg()) used to fire synchronously from inside uart_write(), while TX-byte notifications
- * are deferred (see tx_effect_bh below); that split allowed a config write issued after a TX byte
- * but before the byte's own deferred notification to reach Core BEFORE the byte, inverting guest
- * write order (confirmed: this made TXFIFO_RST a guaranteed no-op against not-yet-notified bytes).
- * UartConfigSummary/UartTxEffect close that gap: every CLKDIV/CONF0 write merges into a pending
- * summary instead of notifying immediately; every accepted TX byte snapshots that summary as its
- * own "configBefore" and resets it, so config effects stay correctly interleaved with the TX byte
- * they preceded, in guest write order, without an unbounded queue (bounded by the same 128-byte
- * capacity s->tx_fifo already enforces -- see uart_write()'s A_UART_FIFO case). */
-typedef struct UartConfigSummary {
-    bool clkdivDirty;
-    uint32_t clkdivValue;
-
-    bool conf0StateDirty;
-    uint32_t conf0StateValue;
-
-    bool txFifoReset;
-    bool rxFifoReset;
-} UartConfigSummary;
-
-typedef struct UartTxEffect {
-    uint8_t byte;
-    UartConfigSummary configBefore;
-} UartTxEffect;
-
 typedef struct ESPUARTState {
     SysBusDevice parent_obj;
 
@@ -115,31 +89,16 @@ typedef struct ESPUARTState {
     QEMUTimer tx_timer;
     bool throttle_rx;
     bool rxfifo_tout;
-    /* [FIX] TG0WDT_SYS_RESET investigation -- distinguishes tx_timer's two firings (START a byte
-     * vs FINISH one already in flight) now that the first byte of a burst also goes through this
-     * timer instead of a synchronous call from uart_write(); see uart_send_next()/uart_tx_timer_cb()
-     * in esp32_uart.c. tx_timer/tx_in_flight/frame_time_ns are LOCAL pacing only (guest-visible
-     * FIFO occupancy, UART_STATUS, IRQ) -- they no longer have any role in Core notification
-     * ordering, see tx_effect_bh below. */
+    /* The transmitter, as the Core's USART drives the TX pin (see esp32_uart.c): tx_fifo holds the bytes
+     * still waiting, the one being shifted out left it when its frame started (tx_frame_start_ns, ends at
+     * tx_frame_end_ns, when tx_timer fires). tx_done latches UART_INT_RAW.TX_DONE. */
     bool tx_in_flight;
+    bool tx_done;
+    unsigned tx_frame_bits;
+    uint64_t tx_frame_start_ns;
+    uint64_t tx_frame_end_ns;
     unsigned baud_rate;
-    uint64_t frame_time_ns;
-
-    /* Deferred, ordered Core-notification path -- decoupled from tx_timer/frame_time_ns on
-     * purpose (see comment above UartConfigSummary). Drained back-to-back by tx_effect_bh,
-     * scheduled via QEMU's existing (idempotent) qemu_bh_schedule(), never by a new mechanism. */
-    QEMUBH *tx_effect_bh;
-    UartConfigSummary pending_config;
-    UartTxEffect tx_effects[UART_FIFO_LENGTH];
-    unsigned tx_effect_count;
-    /* E118-AUDIT (EVIDENCE.md, 2026-09-05): post-E118, tx_effect_bh() can leave a genuine backlog
-     * (VNEXT_B lane 0 under WOULD_BLOCK) instead of always fully draining every call -- tx_fifo
-     * keeps draining independently, at its own baud-rate pace, regardless of that backlog, so
-     * tx_effect_count reaching UART_FIFO_LENGTH no longer implies tx_fifo is also full. Indexed by
-     * cpu->cpu_index (0/1): the real vCPU blocked in uart_write()'s A_UART_FIFO case, waiting for a
-     * backlog slot (NOT for VNEXT_B ring credit -- a different resource, see esp32_uart.c). NULL
-     * when that core is not waiting. */
-    struct CPUState *tx_backlog_waiter[2];
+    uint32_t bit_ns; /* the bit time the Core has (CLKDIV is sent to it in ns) */
 
     uint8_t use_apb;
     uint32_t clkdiv;
@@ -185,9 +144,3 @@ void esp32_uart_update_irq(ESP32UARTState *s);
 /* C2A delivery hook: the transport consumer injects an already framed byte into
  * the guest-visible RX FIFO.  It does not perform a Core wait or a register read. */
 void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte);
-
-/* E118 (EVIDENCE.md, 2026-09-05): called from vnext_b.c's vnext_resume() sweep once lane 0
- * regains credit after this UART's TX BH observed VNEXT_WOULD_BLOCK there. Reschedules the BH
- * (qemu_bh_schedule) for every bound instance that actually has a backlog (tx_effect_count > 0);
- * a no-op otherwise. Never touches any CPU, never blocks. */
-void esp32_uart_vnext_credit_available(void);

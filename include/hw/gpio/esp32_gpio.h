@@ -50,3 +50,5 @@ void esp32_gpio_vnext_input(uint64_t address, uint64_t value);
 /* True when some pin has a GPIO interrupt armed (INT_TYPE set and an INT_ENA bit), i.e. the guest
  * can see a pad edge without reading GPIO_IN. Used by the VNEXT_B exact lockstep. */
 bool esp32_gpio_vnext_irq_armed(void);
+/* Light sleep: some pin with WAKEUP_ENABLE is at its INT_TYPE level (RTC_CNTL GPIO wakeup). */
+bool esp32_gpio_wakeup_pending(void);

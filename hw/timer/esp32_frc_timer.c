@@ -24,7 +24,7 @@
 
 static uint64_t esp32_frc_timer_get_count(Esp32FrcTimerState *s, uint64_t ns_now)
 {
-    if (!s->enable) {
+    if (!s->enable || s->clock_gated) {
         return s->count_base;
     }
     uint64_t ns_from_base = ns_now - s->ns_base;
@@ -65,6 +65,22 @@ static void esp32_frc_timer_cb(void *opaque)
 
     if (s->autoload) {
         esp32_frc_timer_update_alarm(s, s->alarm_reg, count_now, ns_now);
+    }
+}
+
+/* Light sleep: the count holds from the gate to the ungate (the time base restarts there) and so does the
+ * alarm. */
+void esp32_frc_timer_clock_gate(Esp32FrcTimerState *s, bool gated)
+{
+    if (s->clock_gated == gated) return;
+    const uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->count_base = esp32_frc_timer_get_count(s, ns_now);
+    s->ns_base = ns_now;
+    s->clock_gated = gated;
+    if (gated || !s->enable) {
+        timer_del(&s->alarm_timer);
+    } else {
+        esp32_frc_timer_update_alarm(s, s->alarm_reg, s->count_base, ns_now);
     }
 }
 
@@ -171,8 +187,21 @@ static void esp32_frc_timer_set_apb_freq(Object *obj, Visitor *v,
                                   Error **errp)
 {
     Esp32FrcTimerState *s = ESP32_FRC_TIMER(opaque);
-    visit_type_uint32(v, name, &s->apb_freq, errp);
-
+    uint32_t freq;
+    if (!visit_type_uint32(v, name, &freq, errp) || freq == s->apb_freq) {
+        return;
+    }
+    /* The new APB clock changes the rate from now on; the count up to here stays at the old one (see
+     * esp32_timg_set_apb_freq). */
+    const uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s->apb_freq) {
+        s->count_base = esp32_frc_timer_get_count(s, ns_now);
+    }
+    s->ns_base = ns_now;
+    s->apb_freq = freq;
+    if (s->enable && !s->clock_gated) {
+        esp32_frc_timer_update_alarm(s, s->alarm_reg, s->count_base, ns_now);
+    }
 }
 
 static const MemoryRegionOps esp32_frc_timer_ops = {
@@ -186,6 +215,7 @@ static void esp32_frc_timer_reset(DeviceState *dev)
     Esp32FrcTimerState *s = ESP32_FRC_TIMER(dev);
 
     s->prescaler = 1;
+    s->clock_gated = false;
 }
 
 static void esp32_frc_timer_realize(DeviceState *dev, Error **errp)

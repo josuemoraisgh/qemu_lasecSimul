@@ -55,5 +55,3 @@ REG32(TWAI_CLOCK_DIVIDER, 0x7c)
 
 /* vNext-B: an event the Core's controller produced (IR bits, ALC, ECC, MOD on bus off, a received frame). */
 void esp32_twai_vnext_event(uint64_t address, uint64_t value);
-/* DPORT_PERIP_RST_EN.TWAI_RST: the peripheral reset ESP-IDF uses at install and in its errata workarounds. */
-void esp32_twai_peripheral_reset(void);

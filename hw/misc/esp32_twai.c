@@ -257,14 +257,6 @@ static void esp32_twai_reset(DeviceState *dev)
     qemu_irq_lower(s->irq);
 }
 
-void esp32_twai_peripheral_reset(void)
-{
-    Esp32TwaiState *s = esp32_twai_device;
-    if (!s) return;
-    writeReg(s->iomem.addr + 0x2fc, 1); /* the Core's controller too (first: may replay the store) */
-    esp32_twai_reset(DEVICE(s));
-}
-
 static void esp32_twai_init(Object *obj)
 {
     Esp32TwaiState *s = ESP32_TWAI(obj);

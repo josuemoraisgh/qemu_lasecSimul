@@ -93,6 +93,8 @@ typedef struct Esp32DportState {
     qemu_irq cache_ill_irq;
     qemu_irq flash_enc_en_gpio;
     qemu_irq flash_dec_en_gpio;
+    /* PERIP_RST_EN, one line per bit: the level is the bit (1 = held in reset), see esp32_dport.c. */
+    qemu_irq perip_rst[32];
 
     bool appcpu_reset_state;
     bool appcpu_reset_pending;
@@ -187,6 +189,7 @@ uint32_t esp32_intmatrix_get_raw_status_bits(void *opaque, int start_bit, int co
 #define ESP32_DPORT_CACHE_ILL_IRQ_GPIO  "cache-ill-irq"
 #define ESP32_DPORT_FLASH_ENC_EN_GPIO   "flash-enc-en"
 #define ESP32_DPORT_FLASH_DEC_EN_GPIO   "flash-dec-en"
+#define ESP32_DPORT_PERIP_RST_GPIO      "perip-rst"
 
 
 REG32(DPORT_APPCPU_RESET, 0x2c)

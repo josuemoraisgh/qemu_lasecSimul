@@ -583,7 +583,10 @@ VnextPublishResult writeReg( uint64_t addr, uint64_t value )
     if (vnext_b_active()) {
         return vnext_b_gpio_write(addr, value);
     }
-    if (!m_arena) {
+    /* Inside qemu_init() (the machine's power-on reset, e.g. esp32_soc_reset's 0x3FF48FFC) nothing goes
+     * to the Core: it starts every firmware load from its own reset, and the ordering lock only exists
+     * after qemu_init(). */
+    if (!m_arena || !m_arenaOrderLockInitialized) {
         return VNEXT_PUBLISHED;
     }
     //printf("Qemu: esp32_gpio_write\n"); fflush( stdout );

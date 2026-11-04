@@ -25,6 +25,7 @@ typedef struct Esp32FrcTimerState {
     uint32_t count_base;
     uint64_t ns_base;
     bool level_int_status;
+    bool clock_gated; /* light sleep: no APB clock, the count holds (esp32_frc_timer_clock_gate) */
 
     /* registers */
     uint32_t load_reg;
@@ -47,3 +48,5 @@ REG32(FRC_TIMER_INT_CLR, 0x0c)
 REG32(FRC_TIMER_ALARM, 0x10)
 
 #define ESP32_FRC_TIMER_STRIDE  0x20
+
+void esp32_frc_timer_clock_gate(Esp32FrcTimerState *s, bool gated);

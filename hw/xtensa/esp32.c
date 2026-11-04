@@ -250,9 +250,31 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 
+/* LASECSIMUL_PC_SAMPLE=1: both CPUs' PC every 2 ms of virtual time for 400 ms after each reset (stderr); a
+ * number above 1 is the count of samples. */
+static QEMUTimer *esp32_pc_sample_timer;
+static int esp32_pc_sample_left;
+static void esp32_pc_sample_cb(void *opaque)
+{
+    Esp32SocState *s = opaque;
+    fprintf(stderr, "[PC] t=%" PRId64 " pc0=0x%08x pc1=0x%08x\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+            (uint32_t)s->cpu[0].env.pc, (uint32_t)s->cpu[1].env.pc);
+    if (--esp32_pc_sample_left > 0)
+        timer_mod_ns(esp32_pc_sample_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+}
+static void esp32_pc_sample_start(Esp32SocState *s)
+{
+    const char *v = getenv("LASECSIMUL_PC_SAMPLE");
+    if (!v || !*v || v[0] == '0') return;
+    if (!esp32_pc_sample_timer) esp32_pc_sample_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp32_pc_sample_cb, s);
+    esp32_pc_sample_left = atoi(v) > 1 ? atoi(v) : 200;
+    timer_mod_ns(esp32_pc_sample_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+}
+
 static void esp32_soc_reset(DeviceState *dev)
 {
     Esp32SocState *s = ESP32_SOC(dev);
+    esp32_pc_sample_start(s);
 
     //printf("\nesp32_soc_reset %i \n\n", s->requested_reset );
 
@@ -272,10 +294,14 @@ static void esp32_soc_reset(DeviceState *dev)
 
     /* The RTC reset also puts the SoC clock back on XTAL and propagates it (esp32_clk_update): until
      * then APB_CLK read 0 and the boot ROM's SPI_CLOCK_REG write divided by it. */
-    if( s->requested_reset & ESP32_SOC_RESET_RTC ) device_cold_reset( DEVICE(&s->rtc_cntl) );
+    if( s->requested_reset & ESP32_SOC_RESET_RTC ) {
+        device_cold_reset( DEVICE(&s->rtc_cntl) );
+        device_cold_reset( DEVICE(&s->sens) ); /* SENS (SAR ADC, touch) is in the RTC domain */
+    }
 
     if( s->requested_reset & ESP32_SOC_RESET_PERIPH )
     {
+        s->dig_clock_gated = false; /* the timer resets below drop their own gates */
         device_cold_reset( DEVICE(&s->dport) );
         device_cold_reset( DEVICE(&s->intmatrix) );
         device_cold_reset( DEVICE(&s->aes) );
@@ -299,6 +325,16 @@ static void esp32_soc_reset(DeviceState *dev)
 
         device_cold_reset( DEVICE(&s->rmt) );
         device_cold_reset( DEVICE(&s->rgb) );
+        device_cold_reset( DEVICE(&s->ledc) );
+        device_cold_reset( DEVICE(&s->pcnt) );
+        device_cold_reset( DEVICE(&s->mcpwm[0]) );
+        device_cold_reset( DEVICE(&s->mcpwm[1]) );
+        device_cold_reset( DEVICE(&s->twai) );
+        /* The digital peripherals the Core models at the pads (GPIO/IO_MUX, UART, I2C, SPI, LEDC, RMT,
+         * PCNT, MCPWM, TWAI engines) are reset with these: a software or watchdog reset left a PWM, a
+         * counter or a CAN transmission running in the Core while the CPU booted again. A private address
+         * no adapter module owns; without vNext-B (the first boot) writeReg() does nothing. */
+        writeReg( 0x3FF48FFC, 1 );
     }
     if (s->requested_reset & ESP32_SOC_RESET_PROCPU)
     {
@@ -317,6 +353,76 @@ static void esp32_soc_reset(DeviceState *dev)
     }
     s->requested_reset = 0;
     s->requested_reset_source = NULL;
+}
+
+/* DPORT_PERIP_RST_EN bit n (hw/misc/esp32_dport.c): the peripheral resets on both edges. Held at 1 it is
+ * in reset on the chip, so the state after the release is the reset one whatever was written meanwhile.
+ * The Core's engines for the pads have already been reset by the adapter module at the register. */
+static void esp32_perip_reset(void *opaque, int n, int level)
+{
+    Esp32SocState *s = ESP32_SOC(opaque);
+    switch (n) {
+    case 0: /* TIMERS_RST: the legacy FRC timers */
+        for (int i = 0; i < ESP32_FRC_COUNT; ++i) device_cold_reset(DEVICE(&s->frc_timer[i]));
+        break;
+    case 1: device_cold_reset(DEVICE(&s->spi[0])); device_cold_reset(DEVICE(&s->spi[1])); break;
+    case 2: device_cold_reset(DEVICE(&s->uart[0])); break;
+    case 5: device_cold_reset(DEVICE(&s->uart[1])); break;
+    case 23: device_cold_reset(DEVICE(&s->uart[2])); break;
+    case 6: device_cold_reset(DEVICE(&s->spi[2])); break;
+    case 16: device_cold_reset(DEVICE(&s->spi[3])); break;
+    case 7: device_cold_reset(DEVICE(&s->i2c[0])); break;
+    case 18: device_cold_reset(DEVICE(&s->i2c[1])); break;
+    case 9: device_cold_reset(DEVICE(&s->rmt)); break;
+    case 10: device_cold_reset(DEVICE(&s->pcnt)); break;
+    case 11: device_cold_reset(DEVICE(&s->ledc)); break;
+    case 13: device_cold_reset(DEVICE(&s->timg[0])); break; /* keeps flash_boot_mode (the strap) */
+    case 15: device_cold_reset(DEVICE(&s->timg[1])); break;
+    case 17: device_cold_reset(DEVICE(&s->mcpwm[0])); break;
+    case 19: device_cold_reset(DEVICE(&s->twai)); break;
+    case 20: device_cold_reset(DEVICE(&s->mcpwm[1])); break;
+    default: break;
+    }
+}
+
+/* RTC_CNTL dig-power-down: deep sleep has the digital domain off, so the timer groups stop counting (their
+ * watchdogs included) until the wake's digital reset. */
+static void esp32_dig_power_down(void *opaque, int n, int level)
+{
+    Esp32SocState *s = ESP32_SOC(opaque);
+    if (!level) return;
+    for (int i = 0; i < ESP32_TIMG_COUNT; ++i) esp32_timg_dig_power_down(&s->timg[i]);
+}
+
+/* RTC_CNTL dig-clock-gate: light sleep stops the CPU and APB clocks, so CCOUNT (and the CCOMPARE timers),
+ * the timer groups and the FRC timers hold from the sleep to the wakeup; the RTC timer, in the RTC domain,
+ * keeps counting. CCOUNT is ccount_base + the time since time_base: moving time_base by the sleep leaves it
+ * out. The CPUs are stalled across both edges. */
+static void esp32_dig_clock_gate(void *opaque, int n, int level)
+{
+    Esp32SocState *s = ESP32_SOC(opaque);
+    const bool gated = level != 0;
+    if (gated == s->dig_clock_gated) return;
+    const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
+        XtensaCPU *cpu = &s->cpu[i];
+        CPUXtensaState *env = &cpu->env;
+        if (gated) {
+            for (int c = 0; c < env->config->nccompare; ++c) timer_del(env->ccompare[c].timer);
+            continue;
+        }
+        env->time_base += now - s->dig_clock_gate_ns;
+        env->ccount_time = now;
+        env->sregs[CCOUNT] = env->ccount_base + (uint32_t)clock_ns_to_ticks(cpu->clock, now - env->time_base);
+        for (int c = 0; c < env->config->nccompare; ++c) {
+            const uint64_t dcc = (uint64_t)(env->sregs[CCOMPARE + c] - env->sregs[CCOUNT] - 1) + 1;
+            timer_mod(env->ccompare[c].timer, now + clock_ticks_to_ns(cpu->clock, dcc));
+        }
+    }
+    for (int i = 0; i < ESP32_TIMG_COUNT; ++i) esp32_timg_clock_gate(&s->timg[i], gated);
+    for (int i = 0; i < ESP32_FRC_COUNT; ++i) esp32_frc_timer_clock_gate(&s->frc_timer[i], gated);
+    s->dig_clock_gated = gated;
+    s->dig_clock_gate_ns = now;
 }
 
 static void esp32_cpu_stall(void* opaque, int n, int level)
@@ -528,9 +634,16 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
 
     memory_region_init_ram(rtcfast_i, NULL, "esp32.rtcfast_i", memmap[ESP32_MEMREGION_RTCSLOW].size, &error_fatal);
     memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_I].base, rtcfast_i);
+    s->rtc_cntl.rtc_fast_ram = memory_region_get_ram_ptr(rtcfast_i); /* its memory CRC engine */
 
     memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
     memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
+    /* The data view reaches the APP CPU too: ESP-IDF keeps RTC_FAST_ATTR data that esp_sleep_start() reads
+     * on whichever core enters sleep (s_adc_tsen_enabled), and Arduino sleeps from setup() on core 1 -- on
+     * the chip that works; here it was a LoadStorePIFAddrError. */
+    MemoryRegion *rtcfast_d_app = g_new(MemoryRegion, 1);
+    memory_region_init_alias(rtcfast_d_app, NULL, "esp32.rtcfast_d_app", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
+    memory_region_add_subregion(&s->cpu_specific_mem[1], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d_app);
 
     for (int i = 0; i < ms->smp.cpus; ++i)
         qdev_realize( DEVICE(&s->cpu[i]), NULL, &error_fatal);
@@ -542,6 +655,10 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     qdev_connect_gpio_out_named( DEVICE(&s->dport)   , ESP32_DPORT_APPCPU_RESET_GPIO, 0, qdev_get_gpio_in_named( dev, ESP32_RTC_CPU_RESET_GPIO, 1));
     qdev_connect_gpio_out_named( DEVICE(&s->dport)   , ESP32_DPORT_APPCPU_STALL_GPIO, 0, qdev_get_gpio_in_named( dev, ESP32_RTC_CPU_STALL_GPIO, 1));
     qdev_connect_gpio_out_named( DEVICE(&s->rtc_cntl), ESP32_DPORT_CLK_UPDATE_GPIO  , 0, qdev_get_gpio_in_named( dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
+    for (int i = 0; i < 32; ++i)
+        qdev_connect_gpio_out_named( DEVICE(&s->dport), ESP32_DPORT_PERIP_RST_GPIO, i, qemu_allocate_irq(esp32_perip_reset, s, i));
+    qdev_connect_gpio_out_named( DEVICE(&s->rtc_cntl), ESP32_RTC_DIG_PD_GPIO, 0, qemu_allocate_irq(esp32_dig_power_down, s, 0));
+    qdev_connect_gpio_out_named( DEVICE(&s->rtc_cntl), ESP32_RTC_DIG_CLK_GATE_GPIO, 0, qemu_allocate_irq(esp32_dig_clock_gate, s, 0));
 
     for (int i = 0; i < ESP32_CPU_COUNT; ++i)
     {
@@ -632,6 +749,11 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
 
     qdev_realize( DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
+    /* RTC_CNTL interrupt (RTC_CNTL_INT_*: sleep, timer, touch, brownout) was not wired. */
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->rtc_cntl), 0, qdev_get_gpio_in(intmatrix_dev, ETS_RTC_CORE_INTR_SOURCE));
+    /* RTC IO MUX was an unimplemented stub: the ext0 wakeup pin, RTC_GPIO_IN, the DAC and touch pads. */
+    qdev_realize( DEVICE(&s->rtcio), &s->rtc_bus, &error_fatal);
+    esp32_soc_add_periph_device( sys_mem, &s->rtcio, DR_REG_RTCIO_BASE);
 
     qdev_connect_gpio_out_named( DEVICE(&s->rtc_cntl), ESP32_RTC_DIG_RESET_GPIO , 0, qdev_get_gpio_in_named( dev, ESP32_RTC_DIG_RESET_GPIO, 0));
     qdev_connect_gpio_out_named( DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0, qdev_get_gpio_in_named( dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -703,6 +825,8 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
         qdev_realize( DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
         esp32_soc_add_periph_device( sys_mem, &s->spi[i], spi_base[i]);
         sysbus_connect_irq( SYS_BUS_DEVICE(&s->spi[i]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_SPI0_INTR_SOURCE + i));
+        if( i >= 1 ) /* SPI1..3 have a DMA interrupt (52-54); SPI0 has none */
+            sysbus_connect_irq( SYS_BUS_DEVICE(&s->spi[i]), 1, qdev_get_gpio_in(intmatrix_dev, ETS_SPI1_DMA_INTR_SOURCE + i - 1));
         s->spi[i].number = i;
     }
 
@@ -759,7 +883,6 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_periph_device( sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
     memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
 
-    esp32_soc_add_unimp_device( sys_mem, "esp32.rtcio"        , DR_REG_RTCIO_BASE   , 0x400 , 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.hinf"         , DR_REG_HINF_BASE    , 0x1000, 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.slc"          , DR_REG_SLC_BASE     , 0x1000, 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.slchost"      , DR_REG_SLCHOST_BASE , 0x1000, 0);
@@ -858,6 +981,7 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "mcpwm0", &s->mcpwm[0], TYPE_ESP32_MCPWM);
     object_initialize_child( obj, "mcpwm1", &s->mcpwm[1], TYPE_ESP32_MCPWM);
     object_initialize_child( obj, "twai", &s->twai, TYPE_ESP32_TWAI);
+    object_initialize_child( obj, "rtcio", &s->rtcio, TYPE_ESP32_RTCIO);
     object_initialize_child( obj, "rsa" , &s->rsa , TYPE_ESP32_RSA);
     object_initialize_child( obj, "sens", &s->sens, TYPE_ESP32_SENS);
     object_initialize_child( obj, "ana" , &s->ana , TYPE_ESP32_ANA);
