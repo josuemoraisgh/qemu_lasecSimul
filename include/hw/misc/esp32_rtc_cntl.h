@@ -89,8 +89,11 @@ typedef struct Esp32RtcCntlState {
      * DEEPSLEEP_RESET, the RTC domain (these registers, RTC memory, the RTC timer) kept; light sleep
      * resumes the cores with SLP_WAKEUP_INT_RAW. */
     QEMUTimer sleep_timer;
+    QEMUTimer sleep_wake_retry_timer;
     bool sleeping;
     bool sleep_deep;
+    bool sleep_wake_pending;
+    uint32_t sleep_wake_cause;
     /* RTC FAST memory (8 KB, set by the SoC) for the memory CRC engine (RTC_CNTL_MEM_CRC). */
     uint8_t *rtc_fast_ram;
 } Esp32RtcCntlState;
