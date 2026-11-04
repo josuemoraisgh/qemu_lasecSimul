@@ -10,6 +10,7 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/misc/esp32_rtcio.h"
+#include "../softmmu/simuliface.h"
 #include "../softmmu/vnext_b.h"
 
 /* The registers keep what the firmware writes, from the reset values of ESP-IDF rtc_io_reg.h; the RTC
@@ -25,10 +26,36 @@ int esp32_rtcio_gpio_of(unsigned rtc)
     return rtc < ARRAY_SIZE(esp32_rtcio_gpio) ? esp32_rtcio_gpio[rtc] : -1;
 }
 
+/* Each RTC pad's MUX_SEL (ESP-IDF rtc_io_reg.h): on, the pad belongs to the RTC domain and the digital
+ * output no longer reaches it. The pad registers (0x7C..0xB8) go to the Core, whose adapter applies that to
+ * the pads (mcu-adapters/espressif-esp32, kRtcPads). */
+static const struct { int8_t gpio; uint8_t offset, mux; } esp32_rtcio_mux[18] = {
+    {4, 0x94, 19}, {0, 0x98, 19}, {2, 0x9C, 19}, {15, 0xA0, 19}, {13, 0xA4, 19}, {12, 0xA8, 19}, {14, 0xAC, 19},
+    {27, 0xB0, 19}, {25, 0x84, 17}, {26, 0x88, 17}, {33, 0x8C, 18}, {32, 0x8C, 17}, {36, 0x7C, 27},
+    {37, 0x7C, 26}, {38, 0x7C, 25}, {39, 0x7C, 24}, {34, 0x80, 29}, {35, 0x80, 28},
+};
+#define ESP32_RTCIO_PADS_FIRST 0x7C
+#define ESP32_RTCIO_PADS_LAST  0xB8
+
+bool esp32_rtcio_pad_is_rtc(int gpio)
+{
+    Esp32RtcIoState *s = esp32_rtcio_device;
+    if (!s) return false;
+    for (unsigned i = 0; i < ARRAY_SIZE(esp32_rtcio_mux); i++)
+        if (esp32_rtcio_mux[i].gpio == gpio) return (s->regs[esp32_rtcio_mux[i].offset / 4] >> esp32_rtcio_mux[i].mux) & 1;
+    return false;
+}
+
 unsigned esp32_rtcio_ext0_sel(void)
 {
     Esp32RtcIoState *s = esp32_rtcio_device;
     return s ? FIELD_EX32(s->regs[A_RTC_IO_EXT_WAKEUP0 / 4], RTC_IO_EXT_WAKEUP0, SEL) : 0;
+}
+
+uint32_t esp32_rtcio_read_reg(unsigned offset)
+{
+    Esp32RtcIoState *s = esp32_rtcio_device;
+    return s && offset / 4 < ESP32_RTCIO_REGS ? s->regs[offset / 4] : 0;
 }
 
 /* Level of GPIO `gpio` at the pad, from the vNext-B snapshot (the Core sees the pads). */
@@ -57,15 +84,24 @@ static void esp32_rtcio_write(void *opaque, hwaddr addr, uint64_t value, unsigne
     Esp32RtcIoState *s = ESP32_RTCIO(opaque);
     if (addr / 4 >= ESP32_RTCIO_REGS) return;
     /* *_W1TS / *_W1TC of RTC_GPIO_OUT, _ENABLE and _STATUS (0x04/0x08, 0x10/0x14, 0x1C/0x20). */
+    hwaddr target = addr;
+    uint32_t v = value;
     switch (addr) {
     case 0x04: case 0x10: case 0x1C:
-        s->regs[addr / 4 - 1] |= value;
-        return;
+        target = addr - 4;
+        v = s->regs[target / 4] | (uint32_t)value;
+        break;
     case 0x08: case 0x14: case 0x20:
-        s->regs[addr / 4 - 2] &= ~value;
-        return;
+        target = addr - 8;
+        v = s->regs[target / 4] & ~(uint32_t)value;
+        break;
     }
-    s->regs[addr / 4] = value;
+    /* RTC_GPIO_OUT, RTC_GPIO_ENABLE (the RTC GPIO outputs, rtc_gpio_set_level) and the pad registers drive the
+     * pads: the Core first (it may replay this store, vNext-B). */
+    const bool pads = target == 0x00 || target == 0x0C ||
+                      (target >= ESP32_RTCIO_PADS_FIRST && target <= ESP32_RTCIO_PADS_LAST);
+    if (pads && s->regs[target / 4] != v) writeReg(s->iomem.addr + target, v);
+    s->regs[target / 4] = v;
 }
 
 static const MemoryRegionOps esp32_rtcio_ops = {
@@ -94,6 +130,8 @@ static void esp32_rtcio_init(Object *obj)
     Esp32RtcIoState *s = ESP32_RTCIO(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     memory_region_init_io(&s->iomem, obj, &esp32_rtcio_ops, s, TYPE_ESP32_RTCIO, 0x400);
+    /* writeReg() may replay the guest store (vNext-B backpressure), see hw/i2c/esp32_i2c.c. */
+    s->iomem.disable_reentrancy_guard = true;
     sysbus_init_mmio(sbd, &s->iomem);
     esp32_rtcio_device = s;
 }

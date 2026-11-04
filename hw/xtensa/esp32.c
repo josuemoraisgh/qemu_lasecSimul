@@ -334,7 +334,7 @@ static void esp32_soc_reset(DeviceState *dev)
          * PCNT, MCPWM, TWAI engines) are reset with these: a software or watchdog reset left a PWM, a
          * counter or a CAN transmission running in the Core while the CPU booted again. A private address
          * no adapter module owns; without vNext-B (the first boot) writeReg() does nothing. */
-        writeReg( 0x3FF48FFC, 1 );
+        writeReg( 0x3FF48FFC, 1 ); /* the Core's adapter resets its digital engines, not the RTC domain */
     }
     if (s->requested_reset & ESP32_SOC_RESET_PROCPU)
     {

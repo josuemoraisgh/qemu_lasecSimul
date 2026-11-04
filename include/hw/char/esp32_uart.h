@@ -17,8 +17,12 @@ REG32(UART_FIFO, 0x0)
 REG32(UART_INT_RAW, 0x4)
 FIELD(UART_INT_RAW, RXFIFO_FULL, 0, 1)
 FIELD(UART_INT_RAW, TXFIFO_EMPTY, 1, 1)
+FIELD(UART_INT_RAW, PARITY_ERR, 2, 1)
+FIELD(UART_INT_RAW, FRM_ERR, 3, 1)
 FIELD(UART_INT_RAW, RXFIFO_OVF, 4, 1)
+FIELD(UART_INT_RAW, BRK_DET, 7, 1)
 FIELD(UART_INT_RAW, RXFIFO_TOUT, 8, 1)
+FIELD(UART_INT_RAW, TX_BRK_DONE, 12, 1)
 FIELD(UART_INT_RAW, TX_DONE, 14, 1)
 REG32(UART_INT_ST, 0x8)
 FIELD(UART_INT_ST, RXFIFO_FULL, 0, 1)
@@ -60,6 +64,9 @@ REG32(UART_RXD_CNT, 0x30)
 /* TODO: implement */
 REG32(UART_CONF0, 0x20)
 REG32(UART_CONF1, 0x24)
+REG32(UART_IDLE_CONF, 0x40)
+FIELD(UART_IDLE_CONF, TX_BRK_NUM, 20, 8)
+REG32(UART_RS485_CONF, 0x44)
 FIELD(UART_CONF1, TOUT_EN, 31, 1)
 FIELD(UART_CONF1, TOUT_THRD, 24, 7)
 FIELD(UART_CONF1, TXFIFO_EMPTY_THRD, 8, 7)
@@ -91,10 +98,12 @@ typedef struct ESPUARTState {
     bool rxfifo_tout;
     /* The transmitter, as the Core's USART drives the TX pin (see esp32_uart.c): tx_fifo holds the bytes
      * still waiting, the one being shifted out left it when its frame started (tx_frame_start_ns, ends at
-     * tx_frame_end_ns, when tx_timer fires). tx_done latches UART_INT_RAW.TX_DONE. */
+     * tx_frame_end_ns, when tx_timer fires), in the format it had then (tx_frame_*: data bits, parity bit,
+     * stop half-bits, DL bits). tx_done latches UART_INT_RAW.TX_DONE. */
     bool tx_in_flight;
+    bool tx_break; /* what is in flight is the break (CONF0 TXD_BRK, IDLE_CONF TX_BRK_NUM zero bits) */
     bool tx_done;
-    unsigned tx_frame_bits;
+    unsigned tx_frame_data, tx_frame_parity, tx_frame_stop_half, tx_frame_dl;
     uint64_t tx_frame_start_ns;
     uint64_t tx_frame_end_ns;
     unsigned baud_rate;
@@ -142,5 +151,9 @@ void esp32_uart_set_rx_timeout(ESP32UARTState *s);
 void esp32_uart_update_irq(ESP32UARTState *s);
 
 /* C2A delivery hook: the transport consumer injects an already framed byte into
- * the guest-visible RX FIFO.  It does not perform a Core wait or a register read. */
-void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte);
+ * the guest-visible RX FIFO.  It does not perform a Core wait or a register read.
+ * `errors`: what the Core's receiver saw in the frame (ESP32_UART_RX_*). */
+#define ESP32_UART_RX_PARITY_ERR 1u
+#define ESP32_UART_RX_FRAME_ERR  2u
+#define ESP32_UART_RX_BREAK      4u
+void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte, uint8_t errors);

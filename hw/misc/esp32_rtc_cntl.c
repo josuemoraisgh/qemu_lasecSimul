@@ -24,6 +24,7 @@
 #include "hw/nvram/esp32_efuse.h"
 #include "hw/misc/esp32_rtcio.h"
 #include "hw/gpio/esp32_gpio.h"
+#include "hw/misc/esp32_sens.h"
 #include "../softmmu/simuliface.h"
 
 
@@ -35,8 +36,10 @@ static void esp32_rtc_update_clk(Esp32RtcCntlState* s);
 #define ESP32_RTC_EXT1_TRIG   BIT(1)
 #define ESP32_RTC_GPIO_TRIG   BIT(2)
 #define ESP32_RTC_TIMER_TRIG  BIT(3)
+#define ESP32_RTC_TOUCH_TRIG  BIT(8)
 /* RTC_CNTL_INT_RAW */
 #define ESP32_RTC_SLP_WAKEUP_INT BIT(0)
+#define ESP32_RTC_TOUCH_INT      BIT(6)
 #define ESP32_RTC_MAIN_TIMER_INT BIT(8)
 
 static Esp32RtcCntlState *esp32_rtc_cntl_device;
@@ -127,6 +130,28 @@ static void esp32_rtc_check_pads(Esp32RtcCntlState *s)
 void esp32_rtc_cntl_pads_changed(void)
 {
     if (esp32_rtc_cntl_device) esp32_rtc_check_pads(esp32_rtc_cntl_device);
+}
+
+bool esp32_rtc_cntl_touch_timer_enabled(void)
+{
+    Esp32RtcCntlState *s = esp32_rtc_cntl_device;
+    return s && (*esp32_rtc_reg(s, A_RTC_CNTL_STATE0) & BIT(23));
+}
+
+uint32_t esp32_rtc_cntl_slow_clk_hz(void)
+{
+    Esp32RtcCntlState *s = esp32_rtc_cntl_device;
+    return s && s->rtc_slowclk_freq ? s->rtc_slowclk_freq : 150000;
+}
+
+void esp32_rtc_cntl_touch_interrupt(void)
+{
+    Esp32RtcCntlState *s = esp32_rtc_cntl_device;
+    if (!s) return;
+    s->int_raw |= ESP32_RTC_TOUCH_INT;
+    esp32_rtc_update_irq(s);
+    const uint32_t ena = FIELD_EX32(*esp32_rtc_reg(s, A_RTC_CNTL_WAKEUP_STATE), RTC_CNTL_WAKEUP_STATE, WAKEUP_ENA);
+    if (s->sleeping && (ena & ESP32_RTC_TOUCH_TRIG)) esp32_rtc_wake(s, ESP32_RTC_TOUCH_TRIG);
 }
 
 static void esp32_rtc_sleep_timer_cb(void *opaque)
@@ -307,6 +332,7 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
 
     case A_RTC_CNTL_STATE0:
         *esp32_rtc_reg(s, addr) = value;
+        esp32_sens_touch_fsm_update(); /* TOUCH_SLP_TIMER_EN */
         if (FIELD_EX32(value, RTC_CNTL_STATE0, SLEEP_EN)) esp32_rtc_sleep_start(s);
         break;
     case A_RTC_CNTL_WAKEUP_STATE: { /* WAKEUP_CAUSE is read-only */

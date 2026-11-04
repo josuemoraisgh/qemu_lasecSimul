@@ -170,3 +170,9 @@ REG32(RTC_CNTL_DATE,   0x13c)
 
 /* A pad level changed (vNext-B, esp32_gpio_vnext_input): an ext0/ext1 wakeup may fire while asleep. */
 void esp32_rtc_cntl_pads_changed(void);
+/* The touch sensor (hw/misc/esp32_sens.c): STATE0.TOUCH_SLP_TIMER_EN runs its timer FSM, on the RTC slow
+ * clock; a touch at the end of a measurement raises RTC_CNTL_TOUCH_INT and wakes a sleep that has
+ * WAKEUP_ENA.TOUCH. */
+bool esp32_rtc_cntl_touch_timer_enabled(void);
+uint32_t esp32_rtc_cntl_slow_clk_hz(void);
+void esp32_rtc_cntl_touch_interrupt(void);

@@ -92,16 +92,34 @@ void esp32_uart_set_rx_timeout(ESP32UARTState *s)
  * published the bytes later than the guest wrote them while this side paced from the write, and the guest saw
  * the UART idle with the Core still sending -- esp_restart() and deep sleep cut the end of the output.
  *
- * The frame: start bit, BIT_NUM + 5 data bits, one stop bit or two (STOP_BIT_NUM 3), each bit_ns long, the
- * Core's own count. */
+ * The frame: start bit, BIT_NUM + 5 data bits, the parity bit (PARITY_EN), then the stop: 1, 1.5 or 2 bits
+ * (STOP_BIT_NUM 1/2/3) and one more for each of RS485_CONF DL0_EN/DL1_EN (ESP-IDF sends 2 stop bits as
+ * STOP_BIT_NUM 1 with DL1_EN, the chip's errata). Each bit is bit_ns long and the stop one interval of
+ * bit_ns * DL bits + bit_ns * half bits / 2: the Core's own integer count (usartStopNs). */
 static unsigned uart_data_bits(const ESP32UARTState *s)
 {
     return 5 + ((s->reg[R_UART_CONF0] >> 2) & 3);
 }
 
-static unsigned uart_frame_bits(const ESP32UARTState *s)
+static unsigned uart_parity_bits(const ESP32UARTState *s)
 {
-    return 1 + uart_data_bits(s) + (((s->reg[R_UART_CONF0] >> 4) & 3) == 3 ? 2 : 1);
+    return (s->reg[R_UART_CONF0] >> 1) & 1;
+}
+
+static unsigned uart_stop_half_bits(const ESP32UARTState *s)
+{
+    const unsigned field = (s->reg[R_UART_CONF0] >> 4) & 3;
+    return field == 3 ? 4 : field == 2 ? 3 : 2;
+}
+
+static unsigned uart_dl_bits(const ESP32UARTState *s)
+{
+    return ((s->reg[R_UART_RS485_CONF] >> 1) & 1) + ((s->reg[R_UART_RS485_CONF] >> 2) & 1);
+}
+
+static uint64_t uart_stop_ns(const ESP32UARTState *s)
+{
+    return (uint64_t)s->bit_ns * s->tx_frame_dl + (uint64_t)s->bit_ns * s->tx_frame_stop_half / 2;
 }
 
 /* LASECSIMUL_UART_TRACE=1: every bit-time change and every frame of UART0 (on stderr). */
@@ -119,26 +137,50 @@ static bool uart_trace(const ESP32UARTState *s)
 static void uart_start_frame(ESP32UARTState *s, uint64_t at)
 {
     if (uart_trace(s))
-        fprintf(stderr, "[UART] frame at=%" PRIu64 " now=%" PRIu64 " bit_ns=%u bits=%u queued=%u\n", at, getQemu_ns(),
-                s->bit_ns, uart_frame_bits(s), fifo8_num_used(&s->tx_fifo));
+        fprintf(stderr, "[UART] frame at=%" PRIu64 " now=%" PRIu64 " bit_ns=%u data=%u parity=%u stop_half=%u dl=%u "
+                "queued=%u\n", at, getQemu_ns(), s->bit_ns, uart_data_bits(s), uart_parity_bits(s),
+                uart_stop_half_bits(s), uart_dl_bits(s), fifo8_num_used(&s->tx_fifo));
     fifo8_pop(&s->tx_fifo);
     s->tx_in_flight = true;
-    s->tx_frame_bits = uart_frame_bits(s);
+    s->tx_frame_data = uart_data_bits(s);
+    s->tx_frame_parity = uart_parity_bits(s);
+    s->tx_frame_stop_half = uart_stop_half_bits(s);
+    s->tx_frame_dl = uart_dl_bits(s);
     s->tx_frame_start_ns = at;
-    s->tx_frame_end_ns = at + (uint64_t)s->bit_ns * s->tx_frame_bits;
+    s->tx_frame_end_ns = at + (uint64_t)s->bit_ns * (1 + s->tx_frame_data + s->tx_frame_parity) + uart_stop_ns(s);
     timer_mod_ns(&s->tx_timer, s->tx_frame_end_ns);
 }
 
-/* UART_STATUS.ST_UTX_OUT: 0 idle, 1 start bit, 2.. data bits, 11/12 the stop bits. */
+/* The break: with CONF0 TXD_BRK on, once the FIFO is empty the transmitter holds the line at 0 for TX_BRK_NUM
+ * bits, then raises TX_BRK_DONE (ESP-IDF uart_write_bytes_with_break() waits for it, and its ISR turns TXD_BRK
+ * off). The Core does the same at the same instant (usartStartBreak). */
+static void uart_start_break(ESP32UARTState *s, uint64_t at)
+{
+    s->tx_in_flight = true;
+    s->tx_break = true;
+    s->tx_frame_start_ns = at;
+    s->tx_frame_end_ns = at + (uint64_t)s->bit_ns * FIELD_EX32(s->reg[R_UART_IDLE_CONF], UART_IDLE_CONF, TX_BRK_NUM);
+    timer_mod_ns(&s->tx_timer, s->tx_frame_end_ns);
+}
+
+/* UART_STATUS.ST_UTX_OUT: 0 idle, 1 start bit, 2..9 data bits, 10 parity, 11/12 the stop bits, 13/14 DL. The
+ * TRM lists no state for the break; it is not idle (uart_ll_is_tx_idle), so 15. */
 static uint32_t uart_tx_state(const ESP32UARTState *s)
 {
-    if (!s->tx_in_flight) return 0;
+    if (!s->tx_in_flight || !s->bit_ns) return 0;
+    if (s->tx_break) return 15;
     const uint64_t now = getQemu_ns();
-    const uint64_t bit = now > s->tx_frame_start_ns && s->bit_ns ? (now - s->tx_frame_start_ns) / s->bit_ns : 0;
-    const unsigned data = uart_data_bits(s);
+    const uint64_t t = now > s->tx_frame_start_ns ? now - s->tx_frame_start_ns : 0;
+    const uint64_t bit = t / s->bit_ns;
+    const unsigned data = s->tx_frame_data;
     if (bit == 0) return 1;
     if (bit <= data) return 1 + bit;
-    return bit == data + 1 ? 11 : 12;
+    if (s->tx_frame_parity && bit == data + 1) return 10;
+    const uint64_t stop = t - (uint64_t)s->bit_ns * (1 + data + s->tx_frame_parity);
+    if (stop < s->bit_ns) return 11;
+    const uint64_t stop_ns = (uint64_t)s->bit_ns * s->tx_frame_stop_half / 2;
+    if (stop < stop_ns) return 12;
+    return stop - stop_ns < s->bit_ns ? 13 : 14;
 }
 
 static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
@@ -262,6 +304,10 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
 
     case A_UART_INT_CLR:
         s->reg[R_UART_INT_ST] &= ~((uint32_t) value);
+        /* The latched receive errors (esp32_uart_vnext_rx_byte) and TX_BRK_DONE */
+        s->reg[R_UART_INT_RAW] &= ~((uint32_t) value & (R_UART_INT_RAW_PARITY_ERR_MASK | R_UART_INT_RAW_FRM_ERR_MASK |
+                                                        R_UART_INT_RAW_RXFIFO_OVF_MASK | R_UART_INT_RAW_BRK_DET_MASK |
+                                                        R_UART_INT_RAW_TX_BRK_DONE_MASK));
         s->reg[addr / 4] = value;
         if (value & R_UART_INT_CLR_RXFIFO_TOUT_MASK) {
             s->rxfifo_tout = false;
@@ -308,14 +354,27 @@ static void uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int s
          * bit time if TICK_REF_ALWAYS_ON changed the clock): it may replay this store. */
         writeReg( s->iomem.addr + A_UART_CONF0, value );
         if( bit_ns != s->bit_ns ) writeReg( s->iomem.addr + A_UART_CLKDIV, bit_ns );
+        const bool brk_on = (value & (1u << 8)) && !(s->reg[addr / 4] & (1u << 8));
         s->reg[addr / 4] = value;
         s->use_apb = use_apb;
         s->baud_rate = baud_rate;
         s->bit_ns = bit_ns;
         /* TXFIFO_RST empties the FIFO; the byte already in the shifter goes on, as in the Core. */
         if( value & (1u << 18) ) fifo8_reset( &s->tx_fifo );
+        /* TXD_BRK turned on with nothing left to send: the break starts now (in the Core too). */
+        if( brk_on && !s->tx_in_flight && !fifo8_num_used( &s->tx_fifo ) ) uart_start_break( s, getQemu_ns() );
         break;
     }
+    case A_UART_IDLE_CONF:
+        /* TX_BRK_NUM: the next break's length, in the Core too. First: it may replay this store. */
+        if( (uint32_t) value != s->reg[addr / 4] ) writeReg( s->iomem.addr + A_UART_IDLE_CONF, value );
+        s->reg[addr / 4] = value;
+        break;
+    case A_UART_RS485_CONF:
+        /* DL0_EN/DL1_EN lengthen the stop from the next frame on, in the Core too. First: it may replay this store. */
+        if( (uint32_t) value != s->reg[addr / 4] ) writeReg( s->iomem.addr + A_UART_RS485_CONF, value );
+        s->reg[addr / 4] = value;
+        break;
     case A_UART_CONF1:
         s->reg[addr / 4] = value;
         s->tx_empty_threshold = FIELD_EX32(s->reg[R_UART_CONF1], UART_CONF1, TXFIFO_EMPTY_THRD);
@@ -381,11 +440,22 @@ void uart_receive(void *opaque, const uint8_t *buf, int size)
     esp32_uart_update_irq(s);
 }
 
-void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte)
+/* The byte goes to the FIFO even with a parity or frame error, as on the ESP32 (it has no ERR_WR_MASK); the
+ * errors latch PARITY_ERR, FRM_ERR and BRK_DET until INT_CLR. A full FIFO drops it with RXFIFO_OVF. */
+void esp32_uart_vnext_rx_byte(uint32_t uart_index, uint8_t byte, uint8_t errors)
 {
     if (uart_index >= 3 || !vnext_uart_instances[uart_index]) return;
     ESP32UARTState *s = vnext_uart_instances[uart_index];
-    if (fifo8_num_free(&s->rx_fifo) == 0) return;
+    uint32_t raw = s->reg[R_UART_INT_RAW];
+    if (errors & ESP32_UART_RX_PARITY_ERR) raw = FIELD_DP32(raw, UART_INT_RAW, PARITY_ERR, 1);
+    if (errors & ESP32_UART_RX_FRAME_ERR) raw = FIELD_DP32(raw, UART_INT_RAW, FRM_ERR, 1);
+    if (errors & ESP32_UART_RX_BREAK) raw = FIELD_DP32(raw, UART_INT_RAW, BRK_DET, 1);
+    if (fifo8_num_free(&s->rx_fifo) == 0) raw = FIELD_DP32(raw, UART_INT_RAW, RXFIFO_OVF, 1);
+    s->reg[R_UART_INT_RAW] = raw;
+    if (fifo8_num_free(&s->rx_fifo) == 0) {
+        esp32_uart_update_irq(s);
+        return;
+    }
     fifo8_push(&s->rx_fifo, byte);
     esp32_uart_set_rx_timeout(s);
     esp32_uart_update_irq(s);
@@ -405,14 +475,22 @@ static void uart_tx_timer_cb(void* opaque)
     ESP32UARTState *s = ESP32_UART(opaque);
 
     /* The frame in the shifter ended: the next byte starts at that very instant, back to back as the
-     * Core sends it; with none, the transmitter is done (TX_DONE). */
+     * Core sends it; with none, the transmitter is done (TX_DONE), and with TXD_BRK the break follows. */
     if (uart_trace(s))
-        fprintf(stderr, "[UART] end in_flight=%d end=%" PRIu64 " now=%" PRIu64 " queued=%u\n", s->tx_in_flight,
-                s->tx_frame_end_ns, getQemu_ns(), fifo8_num_used(&s->tx_fifo));
+        fprintf(stderr, "[UART] end in_flight=%d break=%d end=%" PRIu64 " now=%" PRIu64 " queued=%u\n", s->tx_in_flight,
+                s->tx_break, s->tx_frame_end_ns, getQemu_ns(), fifo8_num_used(&s->tx_fifo));
     if( !s->tx_in_flight ) return;
     s->tx_in_flight = false;
-    if( fifo8_num_used( &s->tx_fifo ) ) uart_start_frame( s, s->tx_frame_end_ns );
-    else s->tx_done = true;
+    if( s->tx_break ) {
+        s->tx_break = false;
+        s->reg[R_UART_INT_RAW] = FIELD_DP32(s->reg[R_UART_INT_RAW], UART_INT_RAW, TX_BRK_DONE, 1);
+        if( fifo8_num_used( &s->tx_fifo ) ) uart_start_frame( s, s->tx_frame_end_ns );
+    } else if( fifo8_num_used( &s->tx_fifo ) ) {
+        uart_start_frame( s, s->tx_frame_end_ns );
+    } else {
+        s->tx_done = true;
+        if( s->reg[R_UART_CONF0] & (1u << 8) ) uart_start_break( s, s->tx_frame_end_ns );
+    }
     esp32_uart_update_irq(s);
 }
 
@@ -445,6 +523,8 @@ static void esp32_uart_reset(DeviceState *dev)
     /* The chip's CONF0 reset: TICK_REF_ALWAYS_ON, one stop bit, 8 data bits (the frames sent before the
      * first CONF0 write, as in the Core). */
     s->reg[R_UART_CONF0] = 0x0800001C;
+    /* IDLE_CONF reset: RX_IDLE_THRHD 0x100, TX_IDLE_NUM 0x100, TX_BRK_NUM 10 (the Core's usart too) */
+    s->reg[R_UART_IDLE_CONF] = 0x00A40100;
 
     s->use_apb = 1;
     s->clkdiv = 11104;
@@ -466,6 +546,7 @@ static void esp32_uart_reset(DeviceState *dev)
      * Corrigido cancelando tx_timer aqui tambem, mesmo padrao ja usado pra throttle_timer. */
     timer_del(&s->tx_timer);
     s->tx_in_flight = false;
+    s->tx_break = false;
     s->tx_done = false;
     timer_del(&s->throttle_timer);
     s->throttle_rx = false;

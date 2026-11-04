@@ -16,6 +16,8 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/misc/esp32_sens.h"
+#include "hw/misc/esp32_rtcio.h"
+#include "hw/misc/esp32_rtc_cntl.h"
 #include "../softmmu/simuliface.h"
 #include "../softmmu/vnext_b.h"
 
@@ -27,6 +29,16 @@
 #define SENS_SAR_MEAS_START1    0x54  /* DATA [15:0], DONE 16, START 17, START_FORCE 18, EN_PAD [30:19] */
 #define SENS_SAR_READ_CTRL2     0x90  /* SAR2_DATA_INV bit 29 */
 #define SENS_SAR_MEAS_START2    0x94
+/* Touch: MEAS_DELAY [15:0] and XPD_WAIT [23:16] in RTC_FAST (8 MHz) cycles, OUT_SEL 24, OUT_1EN 25. */
+#define SENS_SAR_TOUCH_CTRL1    0x58
+#define SENS_SAR_TOUCH_THRES1   0x5c  /* THRES1..5: channel 2k in [31:16], 2k+1 in [15:0] */
+#define SENS_SAR_TOUCH_OUT1     0x70  /* OUT1..5, the same layout */
+/* MEAS_EN [9:0] (the touched pads), MEAS_DONE 10, START_FSM_EN 11, START_EN 12, START_FORCE 13,
+ * SLEEP_CYCLES [29:14] (RTC slow clock), MEAS_EN_CLR 30. */
+#define SENS_SAR_TOUCH_CTRL2    0x84
+#define SENS_SAR_TOUCH_ENABLE   0x8c  /* WORKEN [9:0], OUTEN2 [19:10], OUTEN1 [29:20] */
+#define SENS_TOUCH_PROBE        0x380 /* the Core's touch probe (adapter TouchState), not a chip register */
+#define ESP32_RTC_FAST_HZ       8000000
 
 static bool esp32_analog_trace_enabled(void)
 {
@@ -112,6 +124,152 @@ static uint32_t esp32_sens_vnext_meas(Esp32SensState *s, int unit)
     return raw;
 }
 
+/* Touch sensor (ESP32 TRM, Touch Sensor). Each pad's oscillator charges and discharges the pad between
+ * DREFL and DREFH with a current set by its slope (RTC_IO_TOUCH_PADn_DAC); the count of a measurement is
+ * the cycles in MEAS_DELAY: T * I / (2 C dV). C is the pad's own (20 pF, a DevKitC pad with its trace)
+ * plus what the circuit puts on it, which the Core measures at the start of each measurement (a finger
+ * as a capacitor through a button, a capacitor). I is 1.72 uA per slope step: with Arduino's settings
+ * (0x1000 cycles, 2.7 V/0.5 V/no attenuation, slope 7) touchRead() reads 70 on an untouched pad, a DevKitC's
+ * value, and ~14 with ~80 pF of finger. The SENS registers have channels 8 and 9 swapped against the pads
+ * (ESP-IDF touch_ll_num_wrap): SENS channel 8 is RTC_IO_TOUCH_PAD9 (GPIO32), 9 is PAD8 (GPIO33). A pad is
+ * measured with its WORKEN bit and on the RTC domain (its RTC pad's MUX_SEL, esp32_rtcio_pad_is_rtc): a GPIO
+ * in digital use is never touched. */
+enum { TOUCH_IDLE, TOUCH_SLEEP, TOUCH_XPD, TOUCH_MEASURE };
+
+static Esp32SensState *esp32_sens_device;
+
+static unsigned touch_rtcio_pad(unsigned ch)
+{
+    return ch == 8 ? 9 : ch == 9 ? 8 : ch;
+}
+
+static uint32_t touch_channels(Esp32SensState *s)
+{
+    static const int8_t gpio[10] = {4, 0, 2, 15, 13, 12, 14, 27, 32, 33};
+    const uint32_t worken = s->regs[SENS_SAR_TOUCH_ENABLE / 4] & 0x3ffu;
+    uint32_t mask = 0;
+    for (unsigned ch = 0; ch < 10; ch++)
+        if (((worken >> ch) & 1) && esp32_rtcio_pad_is_rtc(gpio[ch])) mask |= 1u << ch;
+    return mask;
+}
+
+static uint16_t touch_count(unsigned ch, int64_t meas_ns)
+{
+    static const double atten[4] = {1.5, 1.0, 0.5, 0.0}; /* DRANGE */
+    const uint32_t cfg = esp32_rtcio_read_reg(0x90);       /* RTC_IO_TOUCH_CFG */
+    const double high = 2.4 + 0.1 * ((cfg >> 29) & 3) - atten[(cfg >> 25) & 3];
+    const double low = 0.5 + 0.1 * ((cfg >> 27) & 3);
+    const double dv = MAX(high - low, 0.05);
+    const unsigned slope = (esp32_rtcio_read_reg(0x94 + 4 * touch_rtcio_pad(ch)) >> 23) & 7;
+    const double farads = 20e-12 + vnext_b_touch_cap_tenths_pf(ch) * 1e-13;
+    const double count = meas_ns * 1e-9 * slope * 1.72e-6 / (2.0 * farads * dv);
+    static int trace = -1;
+    if (trace < 0) {
+        const char *v = getenv("LASECSIMUL_TOUCH_TRACE");
+        trace = v && *v && v[0] != '0';
+    }
+    if (trace)
+        fprintf(stderr, "[TOUCH-QEMU] ch=%u cfg=%08x pad=%08x slope=%u dv=%.2f cap=%.1fpF meas=%" PRId64 "ns count=%.1f\n", ch,
+                cfg, esp32_rtcio_read_reg(0x94 + 4 * touch_rtcio_pad(ch)), slope, dv, vnext_b_touch_cap_tenths_pf(ch) / 10.0,
+                meas_ns, count);
+    return count >= 65535.0 ? 65535 : (uint16_t)count;
+}
+
+static bool touch_timer_mode(Esp32SensState *s)
+{
+    const uint32_t ctrl2 = s->regs[SENS_SAR_TOUCH_CTRL2 / 4];
+    return esp32_rtc_cntl_touch_timer_enabled() && (ctrl2 & BIT(11)) && !(ctrl2 & BIT(13));
+}
+
+/* A measurement: XPD_WAIT, then MEAS_DELAY. MEAS_DONE drops at its start. */
+static void touch_begin(Esp32SensState *s, int64_t now)
+{
+    const uint32_t ctrl1 = s->regs[SENS_SAR_TOUCH_CTRL1 / 4];
+    s->touch_meas_ns = (int64_t)(ctrl1 & 0xffff) * NANOSECONDS_PER_SECOND / ESP32_RTC_FAST_HZ;
+    s->touch_done = false;
+    s->touch_phase = TOUCH_XPD;
+    timer_mod_ns(&s->touch_timer, now + (int64_t)((ctrl1 >> 16) & 0xff) * NANOSECONDS_PER_SECOND / ESP32_RTC_FAST_HZ);
+}
+
+static void touch_sleep(Esp32SensState *s, int64_t now)
+{
+    const uint32_t cycles = (s->regs[SENS_SAR_TOUCH_CTRL2 / 4] >> 14) & 0xffff;
+    s->touch_phase = TOUCH_SLEEP;
+    timer_mod_ns(&s->touch_timer, now + (int64_t)cycles * NANOSECONDS_PER_SECOND / esp32_rtc_cntl_slow_clk_hz());
+}
+
+/* The end of a measurement: the counts, the touched pads (below the threshold, or above with OUT_SEL),
+ * MEAS_DONE, and the interrupt when SET1 is touched (OUT_1EN) or SET1 and SET2 both are. */
+static void touch_finish(Esp32SensState *s, int64_t now)
+{
+    const uint32_t ctrl1 = s->regs[SENS_SAR_TOUCH_CTRL1 / 4];
+    const bool above = (ctrl1 >> 24) & 1;
+    uint32_t touched = 0;
+    for (unsigned ch = 0; ch < 10; ch++) {
+        if (!((s->touch_mask >> ch) & 1)) continue;
+        s->touch_out[ch] = touch_count(ch, s->touch_meas_ns);
+        const uint32_t thres = s->regs[(SENS_SAR_TOUCH_THRES1 + 4 * (ch / 2)) / 4];
+        const uint16_t th = ch % 2 ? thres & 0xffff : thres >> 16;
+        if (above ? s->touch_out[ch] > th : s->touch_out[ch] < th) touched |= 1u << ch;
+    }
+    s->touch_status |= touched;
+    s->touch_done = true;
+    const uint32_t enable = s->regs[SENS_SAR_TOUCH_ENABLE / 4];
+    const uint32_t set1 = touched & (enable >> 20) & 0x3ff, set2 = touched & (enable >> 10) & 0x3ff;
+    if ((ctrl1 >> 25) & 1 ? set1 != 0 : set1 != 0 && set2 != 0) esp32_rtc_cntl_touch_interrupt();
+    if (touch_timer_mode(s)) touch_sleep(s, now);
+    else s->touch_phase = TOUCH_IDLE;
+}
+
+static void touch_timer_cb(void *opaque)
+{
+    Esp32SensState *s = opaque;
+    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    switch (s->touch_phase) {
+    case TOUCH_SLEEP:
+        touch_begin(s, now);
+        break;
+    case TOUCH_XPD:
+        /* The window opens: the Core measures the capacitance on the pads. A full lane: try again. */
+        s->touch_mask = touch_channels(s);
+        if (vnext_b_active()) {
+            const uint16_t seq = s->touch_seq + 1;
+            if (writeReg(s->iomem.addr + SENS_TOUCH_PROBE, ((uint64_t)seq << 16) | s->touch_mask) != VNEXT_PUBLISHED) {
+                timer_mod_ns(&s->touch_timer, now + 1000);
+                return;
+            }
+            s->touch_seq = seq;
+        }
+        s->touch_phase = TOUCH_MEASURE;
+        timer_mod_ns(&s->touch_timer, now + s->touch_meas_ns);
+        break;
+    case TOUCH_MEASURE:
+        /* The Core has not published this measurement's capacitance yet: hold the guest until it does. */
+        if (vnext_b_active() && vnext_b_touch_done_seq() != s->touch_seq) {
+            vnext_b_lockstep_hold_now();
+            timer_mod_ns(&s->touch_timer, now + 1000);
+            return;
+        }
+        touch_finish(s, now);
+        break;
+    default:
+        break;
+    }
+}
+
+void esp32_sens_touch_fsm_update(void)
+{
+    Esp32SensState *s = esp32_sens_device;
+    if (!s) return;
+    const bool timer = touch_timer_mode(s);
+    if (timer && s->touch_phase == TOUCH_IDLE) {
+        touch_sleep(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    } else if (!timer && s->touch_phase == TOUCH_SLEEP) {
+        timer_del(&s->touch_timer);
+        s->touch_phase = TOUCH_IDLE;
+    }
+}
+
 static uint64_t esp32_sens_read(void *opaque, hwaddr addr, unsigned int size)
 {
     Esp32SensState *s = ESP32_SENS(opaque);
@@ -129,18 +287,13 @@ static uint64_t esp32_sens_read(void *opaque, hwaddr addr, unsigned int size)
         /* The conversion is complete when read (MEAS_DONE): its duration is not modeled. */
         return (s->regs[addr / 4] & ~0x1FFFFu) | 0x10000u | (r & 0xFFFFu);
     }
-    case 0x84://SENS_SAR_TOUCH_CTRL2_REG
-	return (1<<10);
+    case SENS_SAR_TOUCH_CTRL2:
+        return (s->regs[addr / 4] & ~0x7ffu) | (s->touch_status & 0x3ffu) | (s->touch_done ? BIT(10) : 0);
     }
-// 2=gpio2, 3=gpio15, 4=gpio14(13?), 5=gpio12, 7=gpio27, 8=gpio33, 9=gpio32
-// land +/- 300: 2=12166,31743 15=13618,31585 13=15277,31743 12=16798,31743 27=18388,3071 33=13791,2993 32=12166,2914
-// port	       : 2=1417,12132  15=1339,13791  13=1496,15312  12=1417,16694  27=30010,18388 33=30088,13860 32=30010,12201
-    if(addr>=0x70 && addr<0x84) {
-	int n1=((addr-0x70)/4)*2;
-        return ((1500-s->touch_sensor[n1]+rand()%20)<<16) | (1500-s->touch_sensor[n1+1]+rand()%20);
+    if (addr >= SENS_SAR_TOUCH_OUT1 && addr < SENS_SAR_TOUCH_CTRL2) {
+        const unsigned ch = (addr - SENS_SAR_TOUCH_OUT1) / 2;
+        return ((uint32_t)s->touch_out[ch] << 16) | s->touch_out[ch + 1];
     }
-
-//    qemu_guest_getrandom_nofail(&r, sizeof(r));
     return addr < sizeof(s->regs) ? s->regs[addr / 4] : 0;
 }
 
@@ -174,6 +327,17 @@ static void esp32_sens_write(void *opaque, hwaddr addr, uint64_t value,
     int cval;
     Esp32SensState *s = ESP32_SENS(opaque);
    // printf("esp32_sens_write 0x%lx 0x%lx\n",addr, value);
+    if (addr == SENS_SAR_TOUCH_CTRL2) {
+        /* MEAS_EN_CLR clears the touched pads; START_EN rising with START_FORCE starts one measurement. */
+        const uint32_t old = s->regs[addr / 4];
+        if (value & BIT(30)) s->touch_status = 0;
+        s->regs[addr / 4] = (uint32_t)value & ~BIT(30);
+        if ((value & BIT(13)) && (value & BIT(12)) && !(old & BIT(12)) &&
+            (s->touch_phase == TOUCH_IDLE || s->touch_phase == TOUCH_SLEEP))
+            touch_begin(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        esp32_sens_touch_fsm_update();
+        return;
+    }
     if (addr < sizeof(s->regs)) s->regs[addr / 4] = (uint32_t)value;
     switch(addr) {
     case 0x54://SENS_MEAS1_START_SAR
@@ -211,10 +375,11 @@ static void esp32_sens_init(Object *obj)
     s->iomem.disable_reentrancy_guard = true;
     sysbus_init_mmio(sbd, &s->iomem);
 
-    memset(s->touch_sensor, 0, sizeof(s->touch_sensor));
     memset(s->ADC_values, 0, sizeof(s->ADC_values));
     s->channel1 = 0;
     s->channel2 = 0;
+    timer_init_ns(&s->touch_timer, QEMU_CLOCK_VIRTUAL, touch_timer_cb, s);
+    esp32_sens_device = s;
 }
 
 /* Reset values of the SENS registers (every field's default in ESP-IDF sens_reg.h): among them 12-bit
@@ -234,6 +399,12 @@ static void esp32_sens_reset(DeviceState *dev)
     for (size_t i = 0; i < ARRAY_SIZE(resets); i++) s->regs[resets[i].offset / 4] = resets[i].value;
     s->channel1 = 0;
     s->channel2 = 0;
+    timer_del(&s->touch_timer);
+    s->touch_phase = TOUCH_IDLE;
+    s->touch_mask = 0;
+    memset(s->touch_out, 0, sizeof(s->touch_out));
+    s->touch_status = 0;
+    s->touch_done = false;
 }
 
 static void esp32_sens_class_init(ObjectClass *klass, void *data)

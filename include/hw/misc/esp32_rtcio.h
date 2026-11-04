@@ -26,3 +26,7 @@ int esp32_rtcio_gpio_of(unsigned rtc);
 bool esp32_rtcio_pad_level(int gpio);
 /* RTC GPIO selected for the ext0 wakeup (RTC_IO_EXT_WAKEUP0_REG.SEL). */
 unsigned esp32_rtcio_ext0_sel(void);
+/* An RTC_IO register as the firmware left it (the touch configuration, TOUCH_CFG and TOUCH_PADn). */
+uint32_t esp32_rtcio_read_reg(unsigned offset);
+/* GPIO `gpio` is on the RTC domain (its RTC pad's MUX_SEL). */
+bool esp32_rtcio_pad_is_rtc(int gpio);

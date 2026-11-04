@@ -66,6 +66,9 @@ uint32_t vnext_b_mcpwm_timer_status(unsigned index);
 /* TWAI controller state from the snapshot: SR bits TBS..BS | TEC << 8 | REC << 16 (0x3C without vNext-B:
  * waiting for bus-free, there is no bus). */
 uint32_t vnext_b_twai_state(void);
+/* Touch sensor: external capacitance of a SENS channel (0.1 pF) and the last probe the Core finished. */
+uint32_t vnext_b_touch_cap_tenths_pf(unsigned channel);
+uint32_t vnext_b_touch_done_seq(void);
 bool vnext_b_i2c_submit(uint32_t bus, uint32_t flags, uint64_t period_ns,
                         const uint8_t *tx, uint32_t tx_len, uint32_t rx_len);
 uint64_t vnext_b_diag_lane0_exhaustion_count(void);

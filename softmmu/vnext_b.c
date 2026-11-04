@@ -717,6 +717,24 @@ uint32_t vnext_b_twai_state(void) {
     return value;
 }
 
+/* Touch sensor: the capacitance the circuit puts on SENS channel `channel` (0.1 pF), bytes 104-123, and the
+ * last probe the Core finished, bytes 124-125 (hw/misc/esp32_sens.c). */
+uint32_t vnext_b_touch_cap_tenths_pf(unsigned channel) {
+    if (!vnext_b_active() || channel >= 10) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint16_t value = 0;
+    memcpy(&value, s->data + 104 + 2 * channel, sizeof(value));
+    return value;
+}
+
+uint32_t vnext_b_touch_done_seq(void) {
+    if (!vnext_b_active()) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint16_t value = 0;
+    memcpy(&value, s->data + 124, sizeof(value));
+    return value;
+}
+
 static bool vnext_i2c_address(uint64_t address, unsigned *bus, bool *status) {
     if (address >= UINT64_C(0x3FF53000) && address < UINT64_C(0x3FF53100)) {
         *bus = 0; *status = address == UINT64_C(0x3FF53008); return true;
@@ -840,7 +858,8 @@ static void vnext_consume_c2a(void) {
         /* Generic C2A byte delivery: payload is deliberately opaque to the
          * transport; the UART model owns its interpretation and FIFO state. */
         if (event->kind == 2 && event->bytes >= 1)
-            esp32_uart_vnext_rx_byte(event->bytes >= 2 ? event->payload[1] : 0, event->payload[0]);
+            esp32_uart_vnext_rx_byte(event->bytes >= 2 ? event->payload[1] : 0, event->payload[0],
+                                     event->bytes >= 3 ? event->payload[2] : 0);
         if (event->kind == 10 && event->bytes >= sizeof(uint64_t) * 2) {
             uint64_t address = 0, value = 0;
             memcpy(&address, event->payload, sizeof(address));
@@ -1462,6 +1481,8 @@ uint32_t vnext_b_adc_pad_tenths_mv(unsigned pad) { (void)pad; return 0; }
 int32_t vnext_b_pcnt_count(unsigned unit) { (void)unit; return 0; }
 uint32_t vnext_b_mcpwm_timer_status(unsigned index) { (void)index; return 0; }
 uint32_t vnext_b_twai_state(void) { return 0x3c; }
+uint32_t vnext_b_touch_cap_tenths_pf(unsigned channel) { (void)channel; return 0; }
+uint32_t vnext_b_touch_done_seq(void) { return 0; }
 void vnext_b_lockstep_sync_barrier(void) {}
 void vnext_b_lockstep_hold_now(void) {}
 bool vnext_b_lockstep_hold(void) { return false; }
