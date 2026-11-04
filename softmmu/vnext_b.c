@@ -16,6 +16,7 @@
 #include "hw/misc/esp32_pcnt.h"
 #include "hw/misc/esp32_mcpwm.h"
 #include "hw/misc/esp32_twai.h"
+#include "hw/misc/esp32_i2s.h"
 #include "hw/timer/esp32_timg.h"
 #include "softmmu/vnext_b_classify.h"
 #include "vnext_b.h"
@@ -865,7 +866,10 @@ static void vnext_consume_c2a(void) {
             memcpy(&address, event->payload, sizeof(address));
             memcpy(&value, event->payload + sizeof(address), sizeof(value));
             unsigned bus = 0; bool status = false;
-            if (vnext_i2c_address(address, &bus, &status)) {
+            if (address == UINT64_C(0x3FF530F4) || address == UINT64_C(0x3FF670F4)) {
+                /* I2C slave: what the Core's slave saw on the bus. */
+                esp32_i2c_vnext_slave(address == UINT64_C(0x3FF530F4) ? 0 : 1, value);
+            } else if (vnext_i2c_address(address, &bus, &status)) {
                 if (status) vnext_i2c_status[bus] = value;
                 else vnext_i2c_cmd[bus] = value;
             } else if (address == UINT64_C(0x3FF4403C) || address == UINT64_C(0x3FF44040)) {
@@ -885,6 +889,9 @@ static void vnext_consume_c2a(void) {
             } else if (address >= UINT64_C(0x3FF6B000) && address < UINT64_C(0x3FF6B080)) {
                 /* TWAI: an interrupt event, an ALC/ECC capture, bus off, or a received frame. */
                 esp32_twai_vnext_event(address, value);
+            } else if (address == UINT64_C(0x3FF4F0F0)) {
+                /* I2S0 ADC mode: pad voltages the Core sampled at the sample instants. */
+                esp32_i2s_vnext_adc(value);
             }
         }
         qatomic_fetch_add(&vnext_control->artifactProgress, 1);

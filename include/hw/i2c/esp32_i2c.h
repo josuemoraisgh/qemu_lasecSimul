@@ -68,6 +68,8 @@ typedef struct Esp32I2CState {
     uint32_t sr_reg;
 
     uint32_t ctr_reg;
+    uint32_t slave_addr_reg;
+    uint32_t fifo_conf_reg;
     uint32_t timeout_reg;
     uint32_t int_ena_reg;
     uint32_t int_raw_reg;
@@ -100,6 +102,10 @@ void esp32_i2c_vnext_complete(uint32_t bus, uint32_t status, uint32_t first_nack
  * instances with vnextContinuationBacklogged set; a no-op otherwise. Never touches a CPU (this
  * continuation only ever runs with current_cpu==NULL in the first place). */
 void esp32_i2c_vnext_credit_available(void);
+/* Slave mode (CTR.MS_MODE 0): what the Core's slave saw on the bus (vNext-B C2A at the I2C base + 0xF4):
+ * [7:0] byte, [11:8] event (1 byte received, 2 addressed, 3 STOP, 4 a TX FIFO byte went out), bit 12 the
+ * address byte's R/W, [15:13] the main state machine's last state at the STOP. */
+void esp32_i2c_vnext_slave(uint32_t bus, uint64_t value);
 
 
 REG32(I2C_CTR, 0x04);
@@ -113,7 +119,10 @@ FIELD(I2C_STATUS, TXFIFO_CNT, 18, 6);
 
 REG32(I2C_TIMEOUT, 0x0c);
 
+REG32(I2C_SLAVE_ADDR, 0x10);
 REG32(I2C_FIFO_CONF, 0x18);
+FIELD(I2C_FIFO_CONF, RXFIFO_FULL_THRHD, 0, 5);
+FIELD(I2C_FIFO_CONF, TXFIFO_EMPTY_THRHD, 5, 5);
 FIELD(I2C_FIFO_CONF, NONFIFO_EN, 10, 1);
 FIELD(I2C_FIFO_CONF, RX_FIFO_RST, 12, 1);
 FIELD(I2C_FIFO_CONF, TX_FIFO_RST, 13, 1);

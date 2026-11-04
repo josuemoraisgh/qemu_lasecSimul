@@ -16,6 +16,8 @@
 #include "hw/misc/esp32_pcnt.h"
 #include "hw/misc/esp32_mcpwm.h"
 #include "hw/misc/esp32_twai.h"
+#include "hw/misc/esp32_i2s.h"
+#include "hw/misc/esp32_apbctrl.h"
 #include "hw/misc/esp32_rtcio.h"
 #include "hw/misc/esp32_rsa.h"
 #include "hw/timer/esp32_frc_timer.h"
@@ -60,6 +62,8 @@ typedef struct Esp32SocState {
     Esp32PcntState pcnt;
     Esp32McpwmState mcpwm[2];
     Esp32TwaiState twai;
+    Esp32I2sState i2s[2];
+    Esp32ApbCtrlState apbctrl;
     Esp32RtcIoState rtcio;
     Esp32EfuseState efuse;
     ESPRgbState rgb;

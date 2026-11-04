@@ -330,6 +330,9 @@ static void esp32_soc_reset(DeviceState *dev)
         device_cold_reset( DEVICE(&s->mcpwm[0]) );
         device_cold_reset( DEVICE(&s->mcpwm[1]) );
         device_cold_reset( DEVICE(&s->twai) );
+        device_cold_reset( DEVICE(&s->i2s[0]) );
+        device_cold_reset( DEVICE(&s->i2s[1]) );
+        device_cold_reset( DEVICE(&s->apbctrl) );
         /* The digital peripherals the Core models at the pads (GPIO/IO_MUX, UART, I2C, SPI, LEDC, RMT,
          * PCNT, MCPWM, TWAI engines) are reset with these: a software or watchdog reset left a PWM, a
          * counter or a CAN transmission running in the Core while the CPU booted again. A private address
@@ -367,6 +370,8 @@ static void esp32_perip_reset(void *opaque, int n, int level)
         break;
     case 1: device_cold_reset(DEVICE(&s->spi[0])); device_cold_reset(DEVICE(&s->spi[1])); break;
     case 2: device_cold_reset(DEVICE(&s->uart[0])); break;
+    case 4: device_cold_reset(DEVICE(&s->i2s[0])); break;
+    case 21: device_cold_reset(DEVICE(&s->i2s[1])); break;
     case 5: device_cold_reset(DEVICE(&s->uart[1])); break;
     case 23: device_cold_reset(DEVICE(&s->uart[2])); break;
     case 6: device_cold_reset(DEVICE(&s->spi[2])); break;
@@ -747,6 +752,14 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     qdev_realize( DEVICE(&s->twai), &s->periph_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->twai, DR_REG_CAN_BASE);
 
+    /* I2S0/I2S1 were unimplemented stubs (i2s_write()/i2s_read() waited forever for the DMA). */
+    for (int i = 0; i < 2; ++i) {
+        const hwaddr i2s_base[] = { DR_REG_I2S_BASE, DR_REG_I2S1_BASE };
+        qdev_prop_set_uint32( DEVICE(&s->i2s[i]), "unit", i );
+        qdev_realize( DEVICE(&s->i2s[i]), &s->periph_bus, &error_fatal);
+        esp32_soc_add_periph_device( sys_mem, &s->i2s[i], i2s_base[i]);
+    }
+
     qdev_realize( DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
     esp32_soc_add_periph_device( sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
     /* RTC_CNTL interrupt (RTC_CNTL_INT_*: sleep, timer, touch, brownout) was not wired. */
@@ -774,6 +787,8 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->mcpwm[0]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_PWM0_INTR_SOURCE));
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->mcpwm[1]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_PWM1_INTR_SOURCE));
     sysbus_connect_irq( SYS_BUS_DEVICE(&s->twai), 0, qdev_get_gpio_in(intmatrix_dev, ETS_CAN_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->i2s[0]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_I2S0_INTR_SOURCE));
+    sysbus_connect_irq( SYS_BUS_DEVICE(&s->i2s[1]), 0, qdev_get_gpio_in(intmatrix_dev, ETS_I2S1_INTR_SOURCE));
 
     for (int i = 0; i < ESP32_UART_COUNT; ++i)
     {
@@ -886,9 +901,6 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_unimp_device( sys_mem, "esp32.hinf"         , DR_REG_HINF_BASE    , 0x1000, 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.slc"          , DR_REG_SLC_BASE     , 0x1000, 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.slchost"      , DR_REG_SLCHOST_BASE , 0x1000, 0);
-    esp32_soc_add_unimp_device( sys_mem, "esp32.apbctrl"      , DR_REG_APB_CTRL_BASE, 0x1000, 0);
-    esp32_soc_add_unimp_device( sys_mem, "esp32.i2s0"         , DR_REG_I2S_BASE     , 0x1000, 0);
-    esp32_soc_add_unimp_device( sys_mem, "esp32.i2s1"         , DR_REG_I2S1_BASE    , 0x1000, 0);
     esp32_soc_add_unimp_device( sys_mem, "esp32.fe2"          , DR_REG_FE2_BASE     , 0x1000,-1);
     esp32_soc_add_unimp_device( sys_mem, "esp32.chipv7_phy"   , DR_REG_PHY_BASE     , 0x1000,-1);
     esp32_soc_add_unimp_device( sys_mem, "esp32.chipv7_phyb"  , DR_REG_WDEV_BASE    , 0x1000,0);
@@ -896,12 +908,9 @@ static void esp32_soc_realize( DeviceState *dev, Error **errp )
     esp32_soc_add_unimp_device( sys_mem, "esp32.unknown_wifi1", DR_REG_BB_BASE      , 0x1000,-1);
     esp32_soc_add_unimp_device( sys_mem, "esp32.bluetooth"    , DR_REG_BT_BASE      , 0x1000,-1);
 
-    const hwaddr apb_ctrl_date_reg = DR_REG_APB_CTRL_BASE + 0x7c;
-    MemoryRegion *apbctrl_mem = g_new(MemoryRegion, 1);
-    memory_region_init_ram( apbctrl_mem, NULL, "esp32.apbctrl_date_reg", 4 /* bytes */, &error_fatal);
-    memory_region_add_subregion( sys_mem, apb_ctrl_date_reg, apbctrl_mem);
-    uint32_t apb_ctrl_date_reg_val = 0x16042000 | 0x80000000;  /* MSB indicates ECO3 silicon revision */
-    cpu_physical_memory_write( apb_ctrl_date_reg, &apb_ctrl_date_reg_val, 4 );
+    /* APB_CTRL (SYSCON) was an unimplemented stub with only DATE (the ECO3 marker, still there). */
+    qdev_realize( DEVICE(&s->apbctrl), &s->periph_bus, &error_fatal);
+    esp32_soc_add_periph_device( sys_mem, &s->apbctrl, DR_REG_APB_CTRL_BASE);
 
     qemu_register_reset( (QEMUResetHandler*) esp32_soc_reset, dev );
 }
@@ -981,6 +990,9 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child( obj, "mcpwm0", &s->mcpwm[0], TYPE_ESP32_MCPWM);
     object_initialize_child( obj, "mcpwm1", &s->mcpwm[1], TYPE_ESP32_MCPWM);
     object_initialize_child( obj, "twai", &s->twai, TYPE_ESP32_TWAI);
+    object_initialize_child( obj, "apbctrl", &s->apbctrl, TYPE_ESP32_APBCTRL);
+    object_initialize_child( obj, "i2s0", &s->i2s[0], TYPE_ESP32_I2S);
+    object_initialize_child( obj, "i2s1", &s->i2s[1], TYPE_ESP32_I2S);
     object_initialize_child( obj, "rtcio", &s->rtcio, TYPE_ESP32_RTCIO);
     object_initialize_child( obj, "rsa" , &s->rsa , TYPE_ESP32_RSA);
     object_initialize_child( obj, "sens", &s->sens, TYPE_ESP32_SENS);

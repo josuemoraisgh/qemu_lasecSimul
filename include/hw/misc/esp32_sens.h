@@ -35,5 +35,9 @@ typedef struct Esp32SensState {
 
 /* TOUCH_SLP_TIMER_EN, START_FSM_EN or START_FORCE changed: start or stop the timer FSM. */
 void esp32_sens_touch_fsm_update(void);
+/* SAR_DAC_CTRL1.DAC_DIG_FORCE: the DACs are fed by I2S0 (built-in DAC mode). */
+bool esp32_sens_dac_digital(void);
+/* One SAR ADC conversion (esp32_sens.c): `mv` on ADC `unit` (0/1) at `atten` (0..3) and `width` bits. */
+uint32_t esp32_sens_adc_code(int unit, int atten, int width, double mv, bool inv);
 
 //#define ESP32_RNG_BASE (DR_REG_WDEV_BASE + 0x144)

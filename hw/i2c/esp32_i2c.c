@@ -813,6 +813,58 @@ static void esp32_i2c_write_CTR( Esp32I2CState* s, uint16_t newCTR )
     s->ctr_reg = newCTR;
 }
 
+/* Slave mode (ESP32 TRM, I2C slave). The bus is the Core's (Esp32Adapter, i2cSlaveEdge): the address, the
+ * slave address (SLAVE_ADDR), SDA_HOLD and each TX FIFO byte go there from the guest store; the received
+ * bytes, the address match and the STOP come back here. INT_RAW: RXFIFO_FULL (0) at RXFIFO_FULL_THRHD,
+ * TXFIFO_EMPTY (1) at TXFIFO_EMPTY_THRHD, RXFIFO_OVF (2), SLAVE_TRAN_COMP (4) each byte, TRANS_COMPLETE (7)
+ * at the STOP, TRANS_START (9) when addressed; STATUS: SLAVE_RW (1), BUS_BUSY (4), SLAVE_ADDRESSED (5),
+ * SCL_MAIN_STATE_LAST [26:24] -- what Arduino's slave ISR reads (esp32-hal-i2c-slave.c). The original ESP32
+ * does not stretch SCL: an empty TX FIFO sends 0xFF. */
+
+static bool esp32_i2c_slave_mode(Esp32I2CState *s)
+{
+    return !FIELD_EX32(s->ctr_reg, I2C_CTR, MS_MODE);
+}
+
+void esp32_i2c_vnext_slave(uint32_t bus, uint64_t value)
+{
+    if (bus >= 2 || !vnext_i2c_instances[bus]) return;
+    Esp32I2CState *s = vnext_i2c_instances[bus];
+    const unsigned event = (value >> 8) & 0xF;
+    const uint8_t byte = value & 0xFF;
+    switch (event) {
+    case 1: /* a byte received and ACKed */
+        if (fifo8_num_free(&s->rx_fifo) == 0) {
+            s->int_raw_reg |= BIT(2);
+        } else {
+            fifo8_push(&s->rx_fifo, byte);
+            if (fifo8_num_used(&s->rx_fifo) >= FIELD_EX32(s->fifo_conf_reg, I2C_FIFO_CONF, RXFIFO_FULL_THRHD))
+                s->int_raw_reg |= BIT(0);
+        }
+        s->sr_reg |= BIT(6);
+        s->int_raw_reg |= BIT(4);
+        break;
+    case 2: /* addressed */
+        s->sr_reg = (s->sr_reg & ~BIT(1)) | ((value >> 12) & 1 ? BIT(1) : 0) | BIT(4) | BIT(5);
+        s->int_raw_reg |= BIT(9);
+        break;
+    case 3: /* STOP */
+        s->sr_reg = (s->sr_reg & ~(BIT(4) | BIT(5) | (7u << 24))) | ((uint32_t)((value >> 13) & 7) << 24);
+        s->int_raw_reg |= BIT(7);
+        break;
+    case 4: /* a TX FIFO byte went out on the bus */
+        if (fifo8_num_used(&s->tx_fifo)) fifo8_pop(&s->tx_fifo);
+        s->sr_reg |= BIT(6);
+        s->int_raw_reg |= BIT(4);
+        if (fifo8_num_used(&s->tx_fifo) <= FIELD_EX32(s->fifo_conf_reg, I2C_FIFO_CONF, TXFIFO_EMPTY_THRHD))
+            s->int_raw_reg |= BIT(1);
+        break;
+    default:
+        return;
+    }
+    esp32_i2c_update_irq(s);
+}
+
 static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
 {
     //uint32_t res = 0;
@@ -847,6 +899,8 @@ static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)
     case A_I2C_CTR:          return s->ctr_reg;
     case A_I2C_STATUS:       return esp32_i2c_get_status_reg(s);
     case A_I2C_TIMEOUT:      return s->timeout_reg;
+    case A_I2C_SLAVE_ADDR:   return s->slave_addr_reg;
+    case A_I2C_FIFO_CONF:    return s->fifo_conf_reg;
     case A_I2C_FIFO_DATA: {
         if( fifo8_num_used(&s->rx_fifo) == 0) {
             /* Bounded, not silenced: 20,154 of these in one 60 s 16-session run
@@ -885,7 +939,15 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
     case A_I2C_LOW_PERIOD:   s->low_period_reg   = value; esp32_i2c_updt_frequency( s ); break;
     case A_I2C_CTR:          esp32_i2c_write_CTR( s, value ); break;
     case A_I2C_TIMEOUT:      s->timeout_reg      = value; break;
+    case A_I2C_SLAVE_ADDR:
+        /* the Core's slave answers this address. First: it may replay this store. */
+        if( (uint32_t)value != s->slave_addr_reg ) writeReg( s->iomem.addr + A_I2C_SLAVE_ADDR, value );
+        s->slave_addr_reg = value;
+        break;
     case A_I2C_FIFO_CONF:
+        /* TX_FIFO_RST also empties the slave's TX FIFO in the Core. First: it may replay this store. */
+        if( FIELD_EX32(value, I2C_FIFO_CONF, TX_FIFO_RST) ) writeReg( s->iomem.addr + A_I2C_FIFO_CONF, value );
+        s->fifo_conf_reg = value & ~(R_I2C_FIFO_CONF_RX_FIFO_RST_MASK | R_I2C_FIFO_CONF_TX_FIFO_RST_MASK);
         if( FIELD_EX32(value, I2C_FIFO_CONF, NONFIFO_EN) ) error_report("esp32_i2c: APB mode not implemented");
         if( FIELD_EX32(value, I2C_FIFO_CONF, RX_FIFO_RST)) fifo8_reset(&s->rx_fifo);
         if( FIELD_EX32(value, I2C_FIFO_CONF, TX_FIFO_RST)) {
@@ -905,6 +967,8 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
     case A_I2C_FIFO_DATA:
         if( fifo8_num_free(&s->tx_fifo) == 0) error_report("esp32_i2c: write to I2C TX FIFO while it is full");
         else {
+            /* slave: the byte waits for the master's read in the Core. First: it may replay this store. */
+            if( esp32_i2c_slave_mode(s) ) writeReg( s->iomem.addr + A_I2C_FIFO_DATA, value & 0xFF );
             fifo8_push(&s->tx_fifo, value);
             //printf("fifo8_push %lu\n", value);
         }
@@ -914,7 +978,11 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
     case A_I2C_CMD ... (A_I2C_CMD + ESP32_I2C_CMD_COUNT * 4):
         s->cmd_reg[(addr - A_I2C_CMD) / 4] = value;
         break;
-    case A_I2C_SDA_HOLD:     s->sda_hold_reg     = value; break;
+    case A_I2C_SDA_HOLD:
+        /* how long the Core's slave waits after SCL falls to change SDA. First: it may replay this store. */
+        if( (uint32_t)value != s->sda_hold_reg ) writeReg( s->iomem.addr + A_I2C_SDA_HOLD, value );
+        s->sda_hold_reg = value;
+        break;
     case A_I2C_SDA_SAMPLE:   s->sda_sample_reg   = value; break;
     case A_I2C_HIGH_PERIOD:  s->high_period_reg  = value; esp32_i2c_updt_frequency( s ); break;
     case A_I2C_START_HOLD:   s->start_hold_reg   = value; break;
@@ -1015,7 +1083,9 @@ static void esp32_i2c_reset(DeviceState * dev)
     s->burstAddressValid = false;
     s->electricalBusOpen = false;
     s->trans_ongoing = false;
-    s->ctr_reg = 0;
+    s->ctr_reg = 0x3; /* ESP32 TRM reset: SCL/SDA_FORCE_OUT, MS_MODE 0 (slave) */
+    s->slave_addr_reg = 0;
+    s->fifo_conf_reg = 0x01554000; /* NONFIFO_TX/RX_THRES 0x15 (ESP32 TRM) */
     s->timeout_reg = 0;
     s->int_ena_reg = 0;
     s->int_raw_reg = 0;

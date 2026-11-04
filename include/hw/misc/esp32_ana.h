@@ -14,3 +14,7 @@ typedef struct Esp32AnaState {
 } Esp32AnaState;
 
 
+
+/* The APLL coefficients the ROM's analog I2C writes left (hw/misc/esp32_ana.c): `sdm` = (4 + SDM2) << 16 |
+ * SDM1 << 8 | SDM0 and the output divider; APLL = XTAL * sdm / 65536 / (2 * (o_div + 2)). */
+bool esp32_ana_apll(uint32_t *sdm, uint32_t *o_div);

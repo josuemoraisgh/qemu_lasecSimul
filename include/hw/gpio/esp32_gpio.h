@@ -52,3 +52,5 @@ void esp32_gpio_vnext_input(uint64_t address, uint64_t value);
 bool esp32_gpio_vnext_irq_armed(void);
 /* Light sleep: some pin with WAKEUP_ENABLE is at its INT_TYPE level (RTC_CNTL GPIO wakeup). */
 bool esp32_gpio_wakeup_pending(void);
+/* The level peripheral input signal `signal` (gpio_sig_map.h) gets through the GPIO matrix. */
+bool esp32_gpio_in_signal_level(unsigned signal);

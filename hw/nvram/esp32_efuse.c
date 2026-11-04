@@ -182,6 +182,15 @@ static void esp32_efuse_read_op(Esp32EfuseState *s)
     if ((s->efuse_rd.blk0[4] & 0xffu) == 0) {
         s->efuse_rd.blk0[4] |= 80u;
     }
+    /* Without an eFuse image, the factory fuses of the chip on a DevKitC (ESP32-D0WD-V3, the ECO3 that
+     * APB_CTRL_DATE already reports): CHIP_VER_REV1 (BLK0 word 3 bit 15), CHIP_VER_REV2 (word 5 bit 20) and
+     * the D0WD package (word 3 bits 11:9 = 1). Blank, ESP-IDF took the chip for revision 0 and ran its
+     * workarounds, e.g. the APLL without its fractional part (an I2S with use_apll 0.35% slow). */
+    if (s->blk == NULL) {
+        s->efuse_rd.blk0[3] |= BIT(15);
+        s->efuse_rd.blk0[5] |= BIT(20);
+        if (((s->efuse_rd.blk0[3] >> 9) & 7u) == 0 && !(s->efuse_rd.blk0[3] & BIT(2))) s->efuse_rd.blk0[3] |= 1u << 9;
+    }
 
     memset(&s->efuse_rd_dis, 0, sizeof(s->efuse_rd_dis));
     memset(&s->efuse_wr_dis, 0, sizeof(s->efuse_wr_dis));

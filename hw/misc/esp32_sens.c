@@ -103,6 +103,17 @@ static double esp32_adc_ideal_code(int unit, int atten, double mv)
     return lo;
 }
 
+/* A conversion of `mv` on ADC `unit` at `atten` and `width` bits (9..12): the floor of the ideal code at
+ * that width; `inv` as SARx_DATA_INV / APB_SARADC_SARx_INV (the SAR's native output is inverted). */
+uint32_t esp32_sens_adc_code(int unit, int atten, int width, double mv, bool inv)
+{
+    const uint32_t max = (1u << width) - 1u;
+    uint32_t raw = (uint32_t)(esp32_adc_ideal_code(unit, atten, mv) / (double)(1u << (12 - width)));
+    if (raw > max) raw = max;
+    if (!inv) raw = ~raw & max;
+    return raw;
+}
+
 /* MEAS_START1/2 read through vNext-B: the conversion result of the channel selected by EN_PAD, at this
  * very instant (the barrier syncs the Core first). A successive-approximation conversion of `width`
  * bits (SARx_BIT_WIDTH, 9..12) keeps the code's top bits -- the floor of the ideal value at that width,
@@ -257,6 +268,11 @@ static void touch_timer_cb(void *opaque)
     }
 }
 
+bool esp32_sens_dac_digital(void)
+{
+    return esp32_sens_device && (esp32_sens_device->regs[0x98 / 4] & BIT(22));
+}
+
 void esp32_sens_touch_fsm_update(void)
 {
     Esp32SensState *s = esp32_sens_device;
@@ -338,6 +354,9 @@ static void esp32_sens_write(void *opaque, hwaddr addr, uint64_t value,
         esp32_sens_touch_fsm_update();
         return;
     }
+    /* SAR_DAC_CTRL1.DAC_DIG_FORCE: the DACs take I2S0's samples (built-in DAC mode, hw/misc/esp32_i2s.c) instead
+     * of PDAC; the Core drives the pads (adapter RtcIo module). First: it may replay this store. */
+    if (addr == 0x98 && ((s->regs[0x98 / 4] ^ (uint32_t)value) & BIT(22))) writeReg(0x3FF484F4, (value >> 22) & 1);
     if (addr < sizeof(s->regs)) s->regs[addr / 4] = (uint32_t)value;
     switch(addr) {
     case 0x54://SENS_MEAS1_START_SAR
