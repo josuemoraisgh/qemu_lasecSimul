@@ -866,6 +866,192 @@ uint64_t getQemu_ns(void)
  * time may not be progressing during exactly this failure mode. */
 #define LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS (UINT64_C(3) * NANOSECONDS_PER_SECOND)
 
+/* D2 STAGE 1 (2026-08-29, SHADOW/OBSERVATION ONLY): reads coreProgressNs and the current head
+ * entry's timestamp purely to COMPUTE diagnostic statistics -- never consulted by the real
+ * timeout decision above/below. Bounded, aggregate-only state (a handful of scalars, no ring, no
+ * per-iteration I/O); the only I/O is the ONE report printed if-and-only-if the REAL backstop
+ * fires, immediately after its own existing TIMEOUT message. */
+/* D2 STAGE 2A (2026-08-29, CALIBRATION ONLY): a 3s wait at the Stage 1B 1ms sample gate produces
+ * ~3000 samples -- 4096 leaves headroom without being unbounded. */
+#define SHADOW_D2_MAX_SAMPLES 4096
+
+typedef struct ShadowD2State {
+    uint64_t startHostNs;
+    uint64_t startCoreProgressNs;   /* 0 = never observed a valid publish during this wait */
+    uint64_t lastCoreProgressNs;
+    uint64_t lastProgressHostNs;    /* host time of the last observed coreProgressNs change */
+    uint64_t longestZeroProgressNs;
+    uint64_t headEventNs;           /* head entry's simuTime, snapshotted once at wait start */
+    uint64_t sampleCount;
+    uint64_t nextSampleHostNs;      /* D2 STAGE 1B: host time of the next permitted sample */
+    /* D2 STAGE 2A (CALIBRATION ONLY): bounded raw-sample ring -- reuses the exact same 1ms-gated
+     * samples shadowD2Sample() already computes, just retained instead of discarded, purely to
+     * compute windowed-delta distributions offline for NO_PROGRESS_WINDOW_MS/
+     * MATERIAL_PROGRESS_FLOOR_NS calibration. Fixed-size (~64KB), no growth, no per-sample I/O --
+     * not part of the D2 authority path; a temporary calibration aid, not production shape. */
+    uint64_t sampleHostNs[SHADOW_D2_MAX_SAMPLES];
+    uint64_t sampleProgressNs[SHADOW_D2_MAX_SAMPLES];
+    uint32_t ringCount;
+    /* Scratch space for shadowD2ComputeWindowStats() -- lives here (not `static` in that
+     * function) because ShadowD2State is a per-call, thread-local stack variable in the caller
+     * (waitForSynch()), and waitForSynch() can genuinely be entered concurrently from more than
+     * one thread (BQL-held write path vs. BQL-released heartbeat path) -- a `static` scratch
+     * buffer there would be a real cross-thread race, not a hypothetical one. */
+    uint64_t scratchDeltas[SHADOW_D2_MAX_SAMPLES];
+} ShadowD2State;
+
+static void shadowD2Init(ShadowD2State* s, uint64_t nowHostNs)
+{
+    const uint64_t readIndex = qatomic_load_acquire(&m_arena->queueReadIndex);
+    const uint64_t slot = readIndex % QEMU_ARENA_QUEUE_DEPTH;
+    s->startHostNs = nowHostNs;
+    s->startCoreProgressNs = qatomic_load_acquire(&m_arena->coreProgressNs);
+    s->lastCoreProgressNs = s->startCoreProgressNs;
+    s->lastProgressHostNs = nowHostNs;
+    s->longestZeroProgressNs = 0;
+    /* simuTime is stored in PICOSECONDS by the producer (see pushQueueEntry's simuTimePs param
+     * and the *1000 scaling at m_arena->simuTime's own store site) -- convert to ns to match
+     * coreProgressNs's units. */
+    s->headEventNs = m_arena->queue[slot].simuTime / 1000;
+    s->sampleCount = 0;
+    s->nextSampleHostNs = nowHostNs; /* first call to Sample() is always accepted */
+    s->ringCount = 0;
+}
+
+static void shadowD2Sample(ShadowD2State* s, uint64_t nowHostNs)
+{
+    /* D2 STAGE 1B (2026-08-29, observer-effect cleanup): the enclosing waitForSynch() busy-wait
+     * loop iterates tens of millions of times per second -- sampling every iteration measured
+     * ~95M shadow samples over a single 3s wait, which is itself enough extra CPU work to be a
+     * potential (if small) perturbation on the very throughput this shadow exists to measure.
+     * Gate to ~1ms using only a cheap host-time comparison against get_clock() (already used
+     * throughout this file) -- no new timer/thread/handle/Sleep. The enclosing loop's own
+     * structure and the real 3s timeout check below are completely unchanged; this only skips
+     * the body below on most iterations. */
+    if (nowHostNs < s->nextSampleHostNs) {
+        return;
+    }
+    s->nextSampleHostNs = nowHostNs + 1000000; /* 1ms */
+
+    const uint64_t progress = qatomic_load_acquire(&m_arena->coreProgressNs);
+    ++s->sampleCount;
+    if (s->ringCount < SHADOW_D2_MAX_SAMPLES) {
+        s->sampleHostNs[s->ringCount] = nowHostNs;
+        s->sampleProgressNs[s->ringCount] = progress;
+        ++s->ringCount;
+    }
+    if (progress != s->lastCoreProgressNs) {
+        s->lastCoreProgressNs = progress;
+        s->lastProgressHostNs = nowHostNs;
+    } else {
+        const uint64_t idle = nowHostNs - s->lastProgressHostNs;
+        if (idle > s->longestZeroProgressNs) s->longestZeroProgressNs = idle;
+    }
+}
+
+/* D2 STAGE 2A (CALIBRATION ONLY): non-overlapping windows of `windowNs`, walked over the raw
+ * sample ring starting at the first sample. A trailing partial window (less than `windowNs` of
+ * coverage) is dropped -- only complete windows are comparable. coreProgressNs is expected
+ * monotonic non-decreasing during forward execution, so window delta = last sample's value minus
+ * the value at window start. */
+typedef struct ShadowD2WindowStats {
+    uint32_t windowCount;
+    uint64_t minDeltaNs;
+    uint64_t p1DeltaNs;
+    uint64_t p5DeltaNs;
+    uint64_t medianDeltaNs;
+} ShadowD2WindowStats;
+
+static int shadowD2CompareUint64(const void* a, const void* b)
+{
+    const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
+    return (x > y) - (x < y);
+}
+
+static ShadowD2WindowStats shadowD2ComputeWindowStats(ShadowD2State* s, uint64_t windowNs)
+{
+    ShadowD2WindowStats stats;
+    memset(&stats, 0, sizeof(stats));
+    if (s->ringCount < 2 || windowNs == 0) return stats;
+
+    uint64_t* const deltas = s->scratchDeltas; /* per-call scratch, see struct doc-comment */
+    uint32_t deltaCount = 0;
+    uint64_t windowStartHostNs = s->sampleHostNs[0];
+    uint64_t windowStartValue = s->sampleProgressNs[0];
+    uint64_t lastValue = s->sampleProgressNs[0];
+    uint32_t i;
+
+    for (i = 1; i < s->ringCount; ++i) {
+        if (s->sampleHostNs[i] - windowStartHostNs >= windowNs) {
+            deltas[deltaCount++] = lastValue - windowStartValue;
+            windowStartHostNs = s->sampleHostNs[i];
+            windowStartValue = s->sampleProgressNs[i];
+        }
+        lastValue = s->sampleProgressNs[i];
+    }
+    if (deltaCount == 0) return stats;
+
+    qsort(deltas, deltaCount, sizeof(uint64_t), shadowD2CompareUint64);
+    stats.windowCount = deltaCount;
+    stats.minDeltaNs = deltas[0];
+    stats.p1DeltaNs = deltas[(deltaCount * 1) / 100 < deltaCount ? (deltaCount * 1) / 100 : deltaCount - 1];
+    stats.p5DeltaNs = deltas[(deltaCount * 5) / 100 < deltaCount ? (deltaCount * 5) / 100 : deltaCount - 1];
+    stats.medianDeltaNs = deltas[deltaCount / 2];
+    return stats;
+}
+
+static void shadowD2ReportOnTimeout(ShadowD2State* s, uint64_t nowHostNs)
+{
+    const uint64_t hostDurationNs = nowHostNs - s->startHostNs;
+    /* 0 means coreProgressNs was never observed nonzero during this wait -- no valid publication
+     * (either a pre-D2 build on the other side, or Core genuinely never got a poll in). Report
+     * that explicitly rather than a misleading zero-delta. */
+    if (s->startCoreProgressNs == 0 && s->lastCoreProgressNs == 0) {
+        printf("Qemu: [D2-SHADOW] no coreProgressNs publication observed during this wait "
+               "(field absent, stale build, or Core never polled)\n");
+        fflush(stdout);
+        return;
+    }
+    const uint64_t deltaVirtualNs = s->lastCoreProgressNs > s->startCoreProgressNs
+        ? s->lastCoreProgressNs - s->startCoreProgressNs : 0;
+    const double avgRate = hostDurationNs > 0
+        ? (double)deltaVirtualNs / (double)hostDurationNs : 0.0;
+    const uint64_t initialGapNs = s->headEventNs > s->startCoreProgressNs
+        ? s->headEventNs - s->startCoreProgressNs : 0;
+    const uint64_t finalGapNs = s->headEventNs > s->lastCoreProgressNs
+        ? s->headEventNs - s->lastCoreProgressNs : 0;
+    const uint64_t gapReductionNs = initialGapNs > finalGapNs ? initialGapNs - finalGapNs : 0;
+    printf("Qemu: [D2-SHADOW] samples=%llu startProgressNs=%llu endProgressNs=%llu "
+           "deltaVirtualNs=%llu hostDurationNs=%llu avgRate(virtual/host)=%.6f "
+           "longestZeroProgressNs=%llu headEventNs=%llu initialGapNs=%llu finalGapNs=%llu "
+           "gapReductionNs=%llu -- WOULD_HAVE_CONTINUED_WAITING(if D2 were authoritative)=%s\n",
+           (unsigned long long)s->sampleCount,
+           (unsigned long long)s->startCoreProgressNs, (unsigned long long)s->lastCoreProgressNs,
+           (unsigned long long)deltaVirtualNs, (unsigned long long)hostDurationNs, avgRate,
+           (unsigned long long)s->longestZeroProgressNs, (unsigned long long)s->headEventNs,
+           (unsigned long long)initialGapNs, (unsigned long long)finalGapNs,
+           (unsigned long long)gapReductionNs,
+           deltaVirtualNs > 0 ? "yes" : "no");
+
+    /* D2 STAGE 2A (CALIBRATION ONLY): windowed-delta distributions for NO_PROGRESS_WINDOW_MS /
+     * MATERIAL_PROGRESS_FLOOR_NS calibration -- computed from the raw sample ring above, printed
+     * only in this same once-per-real-timeout report. Not consulted by any decision. */
+    {
+        static const uint64_t kWindowsNs[3] = { 100000000ULL, 250000000ULL, 500000000ULL };
+        static const int kWindowsMs[3] = { 100, 250, 500 };
+        int w;
+        for (w = 0; w < 3; ++w) {
+            const ShadowD2WindowStats ws = shadowD2ComputeWindowStats(s, kWindowsNs[w]);
+            printf("Qemu: [D2-SHADOW-WINDOW] windowMs=%d windows=%u minDeltaNs=%llu "
+                   "p1DeltaNs=%llu p5DeltaNs=%llu medianDeltaNs=%llu\n",
+                   kWindowsMs[w], ws.windowCount,
+                   (unsigned long long)ws.minDeltaNs, (unsigned long long)ws.p1DeltaNs,
+                   (unsigned long long)ws.p5DeltaNs, (unsigned long long)ws.medianDeltaNs);
+        }
+    }
+    fflush(stdout);
+}
+
 bool waitForSynch(void)
 {
     if (!m_arena) {
@@ -888,14 +1074,22 @@ bool waitForSynch(void)
     {
         ++m_profileQueueWaits;
         const uint64_t waitStartHostNs = get_clock();
+        ShadowD2State shadow;
+        shadowD2Init(&shadow, waitStartHostNs);
         while( m_arena->queueWriteIndex - qatomic_load_acquire(&m_arena->queueReadIndex) >= QEMU_ARENA_QUEUE_DEPTH )
         {
-            if( get_clock() - waitStartHostNs >= LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS )
+            const uint64_t iterNowHostNs = get_clock();
+            if( iterNowHostNs - waitStartHostNs >= LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS )
             {
                 printf("Qemu: waitForSynch TIMEOUT (fila cheia, HOST PROCESS-HEALTH BACKSTOP) at time %llu\n",
                        (unsigned long long)(now*1000) ); fflush( stdout );
+                /* D2 STAGE 1: shadow report only, AFTER the real decision above -- does not
+                 * influence the `return false` that already happened in text/logic terms above;
+                 * this is purely diagnostic output appended to the existing message. */
+                shadowD2ReportOnTimeout(&shadow, iterNowHostNs);
                 return false;
             }
+            shadowD2Sample(&shadow, iterNowHostNs);
         }
     }
     return true;
