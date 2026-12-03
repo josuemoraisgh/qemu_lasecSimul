@@ -314,6 +314,10 @@ static uint64_t m_profileReadTransactions;
 static uint64_t m_profileQueueWaits;
 static uint64_t m_profileReadWaits;
 static uint64_t m_profileMaxQueueOccupancy;
+/* CANDIDATE A (2026-08-29, queue-full cooperative wait -- see waitForSynch()): aggregate-only
+ * counters, no per-yield logging. Reset alongside the other profile counters below. */
+static uint64_t m_profileQueueWaitYields;
+static uint64_t m_profileQueueWaitHostNs;
 
 typedef struct ArenaTransaction {
     bool restoreIothreadLock;
@@ -383,7 +387,7 @@ static void profileMaybeReport(uint64_t virtualNs)
                                        : 0.0;
     printf("[LasecSimul][PROFILE] mode=%s wall_ns=%llu virtual_ns=%llu "
            "realtime_percent=%.2f events=%llu reads=%llu queue_waits=%llu "
-           "read_waits=%llu max_queue=%llu\n",
+           "read_waits=%llu max_queue=%llu queue_wait_yields=%llu queue_wait_host_ns=%llu\n",
            icount_enabled() ? "deterministic-icount" : "mttcg-realtime",
            (unsigned long long)elapsedWallNs,
            (unsigned long long)elapsedVirtualNs,
@@ -392,7 +396,9 @@ static void profileMaybeReport(uint64_t virtualNs)
            (unsigned long long)m_profileReadTransactions,
            (unsigned long long)m_profileQueueWaits,
            (unsigned long long)m_profileReadWaits,
-           (unsigned long long)m_profileMaxQueueOccupancy);
+           (unsigned long long)m_profileMaxQueueOccupancy,
+           (unsigned long long)m_profileQueueWaitYields,
+           (unsigned long long)m_profileQueueWaitHostNs);
     fflush(stdout);
     m_profileLastReportWallNs = wallNs;
 }
@@ -892,11 +898,33 @@ bool waitForSynch(void)
         {
             if( get_clock() - waitStartHostNs >= LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS )
             {
+                m_profileQueueWaitHostNs += get_clock() - waitStartHostNs;
                 printf("Qemu: waitForSynch TIMEOUT (fila cheia, HOST PROCESS-HEALTH BACKSTOP) at time %llu\n",
                        (unsigned long long)(now*1000) ); fflush( stdout );
                 return false;
             }
+            /* CANDIDATE A (2026-08-29, queue-full cooperative wait): the loop above was a pure
+             * busy-spin -- no sleep, no yield, and (for the writeReg()/MMIO-dispatch path, see
+             * arenaTransactionBegin(serializeDeviceMmio=true)) the BQL is held throughout, per the
+             * existing, unchanged lock-order design. This yields ONLY this thread's own OS
+             * timeslice; it does not touch m_arenaOrderLock, does not release/reacquire the BQL,
+             * does not advance QEMU_CLOCK_VIRTUAL, and does not execute any guest instruction --
+             * the guest cannot observe the difference between spinning and yielding here. Its
+             * purpose is solely to give the host OS scheduler an opportunity to run OTHER
+             * PROCESSES' threads (in particular Core's own consumer thread, which needs no QEMU
+             * lock at all -- BQL is a QEMU-internal, in-process concept) instead of this thread
+             * needlessly holding a full host core for up to 3s. SwitchToThread() is this same
+             * project's own established portable-yield choice on Windows (see the LasecSimul
+             * precision-poll fix in util/main-loop.c) -- used here in a different way: that call
+             * site yields with the BQL already released (a different concern, avoiding vCPU
+             * starvation); this one yields with the BQL deliberately still held, since altering
+             * BQL ownership here is explicitly out of scope for this candidate. */
+#ifdef _WIN32
+            SwitchToThread();
+#endif
+            ++m_profileQueueWaitYields;
         }
+        m_profileQueueWaitHostNs += get_clock() - waitStartHostNs;
     }
     return true;
 }
@@ -1092,6 +1120,8 @@ int simuMain( int argc, char** argv )
         m_profileQueueWaits = 0;
         m_profileReadWaits = 0;
         m_profileMaxQueueOccupancy = 0;
+        m_profileQueueWaitYields = 0;
+        m_profileQueueWaitHostNs = 0;
     }
 
     /* period_ns precisa escalar com 2^shift, senao o heartbeat periodico (simu_event(), que faz
