@@ -305,6 +305,15 @@ QEMUTimer* qtimer;
  */
 static QemuMutex m_arenaOrderLock;
 static bool m_arenaOrderLockInitialized;
+/* D2 STAGE 2B (2026-08-29): waitForSynch() is entered concurrently from more than one thread in
+ * practice (BQL-held write path vs. BQL-released heartbeat path), and the Stage 2B report is
+ * multiple separate printf() calls forming ONE logical, multi-line message -- without this,
+ * concurrent episodes' reports can interleave mid-line (observed directly: a torn line missing
+ * its own prefix, with another thread's content spliced into the middle). Guards ONLY print
+ * emission (a handful of printf calls, no waiting on anything else inside the critical section) --
+ * never held during any wait, so it cannot itself introduce a new deadlock path. */
+static QemuMutex m_d2ShadowPrintLock;
+static bool m_d2ShadowPrintLockInitialized;
 static bool m_profileEnabled;
 static uint64_t m_profileStartWallNs;
 static uint64_t m_profileStartVirtualNs;
@@ -314,6 +323,10 @@ static uint64_t m_profileReadTransactions;
 static uint64_t m_profileQueueWaits;
 static uint64_t m_profileReadWaits;
 static uint64_t m_profileMaxQueueOccupancy;
+/* CANDIDATE A (2026-08-29, queue-full cooperative wait -- see waitForSynch()): aggregate-only
+ * counters, no per-yield logging. Reset alongside the other profile counters below. */
+static uint64_t m_profileQueueWaitYields;
+static uint64_t m_profileQueueWaitHostNs;
 
 typedef struct ArenaTransaction {
     bool restoreIothreadLock;
@@ -383,7 +396,7 @@ static void profileMaybeReport(uint64_t virtualNs)
                                        : 0.0;
     printf("[LasecSimul][PROFILE] mode=%s wall_ns=%llu virtual_ns=%llu "
            "realtime_percent=%.2f events=%llu reads=%llu queue_waits=%llu "
-           "read_waits=%llu max_queue=%llu\n",
+           "read_waits=%llu max_queue=%llu queue_wait_yields=%llu queue_wait_host_ns=%llu\n",
            icount_enabled() ? "deterministic-icount" : "mttcg-realtime",
            (unsigned long long)elapsedWallNs,
            (unsigned long long)elapsedVirtualNs,
@@ -392,7 +405,9 @@ static void profileMaybeReport(uint64_t virtualNs)
            (unsigned long long)m_profileReadTransactions,
            (unsigned long long)m_profileQueueWaits,
            (unsigned long long)m_profileReadWaits,
-           (unsigned long long)m_profileMaxQueueOccupancy);
+           (unsigned long long)m_profileMaxQueueOccupancy,
+           (unsigned long long)m_profileQueueWaitYields,
+           (unsigned long long)m_profileQueueWaitHostNs);
     fflush(stdout);
     m_profileLastReportWallNs = wallNs;
 }
@@ -866,6 +881,202 @@ uint64_t getQemu_ns(void)
  * time may not be progressing during exactly this failure mode. */
 #define LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS (UINT64_C(3) * NANOSECONDS_PER_SECOND)
 
+/* D2 STAGE 1 (2026-08-29, SHADOW/OBSERVATION ONLY): reads coreProgressNs and the current head
+ * entry's timestamp purely to COMPUTE diagnostic statistics -- the real timeout decision below
+ * still uses ONLY get_clock() vs. effectiveCeilingNs(), same shape as before D2 existed.
+ *
+ * D2 STAGE 2B (2026-08-29, CONTROLLED EXTENDED-WAIT EXPERIMENT): replaces Stage 2A's raw
+ * per-1ms-sample ring (which does not scale to a 15s experimental wait) with small, bounded,
+ * streaming per-250ms-window aggregation -- at most SHADOW_D2_MAX_WINDOWS window-deltas retained
+ * (~1KB, enough for ~32s of windows -- past both the 15s experimental ceiling and its 20s
+ * external watchdog), never a per-sample log. Adds an OPT-IN experimental ceiling override
+ * (LASECSIMUL_D2_EXPERIMENTAL_CEILING_MS, milliseconds) purely to OBSERVE what happens after the
+ * real 3s cutoff -- unset, this is byte-for-byte the original 3s path. The 250ms/floor policy
+ * itself is NOT enforced here: this remains a pure observer, offline-replayed afterward: only
+ * get_clock() vs. effectiveCeilingNs decides termination, exactly as before this stage. */
+#define LASECSIMUL_D2_WINDOW_NS (UINT64_C(250) * 1000000ULL)   /* 250ms, Stage 2 policy candidate */
+#define SHADOW_D2_MAX_WINDOWS 128                                /* ~32s of 250ms windows */
+
+typedef struct ShadowD2State {
+    uint64_t startHostNs;
+    uint64_t startCoreProgressNs;   /* 0 = never observed a valid publish during this wait */
+    uint64_t lastCoreProgressNs;
+    uint64_t lastProgressHostNs;    /* host time of the last observed coreProgressNs change */
+    uint64_t longestZeroProgressNs;
+    uint64_t headEventNs;           /* head entry's simuTime, snapshotted once at wait start */
+    uint64_t sampleCount;
+    uint64_t nextSampleHostNs;      /* D2 STAGE 1B: host time of the next permitted sample */
+
+    uint64_t initialReadIndex;
+    uint64_t initialWriteIndex;
+    uint64_t firstReadIndexAdvanceHostNs; /* 0 = not yet observed this wait */
+
+    /* D2 STAGE 2B: streaming per-250ms-window state. Only completed window deltas are kept. */
+    uint64_t windowStartHostNs;
+    uint64_t windowStartValue;
+    uint64_t windowDeltaNs[SHADOW_D2_MAX_WINDOWS];
+    uint64_t windowEndHostNs[SHADOW_D2_MAX_WINDOWS];
+    uint32_t windowCount;
+} ShadowD2State;
+
+static void shadowD2Init(ShadowD2State* s, uint64_t nowHostNs)
+{
+    const uint64_t readIndex = qatomic_load_acquire(&m_arena->queueReadIndex);
+    const uint64_t slot = readIndex % QEMU_ARENA_QUEUE_DEPTH;
+    s->startHostNs = nowHostNs;
+    s->startCoreProgressNs = qatomic_load_acquire(&m_arena->coreProgressNs);
+    s->lastCoreProgressNs = s->startCoreProgressNs;
+    s->lastProgressHostNs = nowHostNs;
+    s->longestZeroProgressNs = 0;
+    /* simuTime is stored in PICOSECONDS by the producer (see pushQueueEntry's simuTimePs param
+     * and the *1000 scaling at m_arena->simuTime's own store site) -- convert to ns to match
+     * coreProgressNs's units. */
+    s->headEventNs = m_arena->queue[slot].simuTime / 1000;
+    s->sampleCount = 0;
+    s->nextSampleHostNs = nowHostNs; /* first call to Sample() is always accepted */
+
+    s->initialReadIndex = readIndex;
+    s->initialWriteIndex = m_arena->queueWriteIndex;
+    s->firstReadIndexAdvanceHostNs = 0;
+
+    s->windowStartHostNs = nowHostNs;
+    s->windowStartValue = s->startCoreProgressNs;
+    s->windowCount = 0;
+}
+
+static void shadowD2Sample(ShadowD2State* s, uint64_t nowHostNs)
+{
+    /* D2 STAGE 1B (2026-08-29, observer-effect cleanup): gate to ~1ms using only a cheap
+     * host-time comparison against get_clock() (already used throughout this file) -- no new
+     * timer/thread/handle/Sleep. The enclosing loop's own structure and the real timeout check
+     * are completely unchanged; this only skips the body below on most iterations. */
+    if (nowHostNs < s->nextSampleHostNs) {
+        return;
+    }
+    s->nextSampleHostNs = nowHostNs + 1000000; /* 1ms */
+
+    const uint64_t progress = qatomic_load_acquire(&m_arena->coreProgressNs);
+    ++s->sampleCount;
+
+    if (s->firstReadIndexAdvanceHostNs == 0) {
+        const uint64_t readIndexNow = qatomic_load_acquire(&m_arena->queueReadIndex);
+        if (readIndexNow != s->initialReadIndex) {
+            s->firstReadIndexAdvanceHostNs = nowHostNs;
+        }
+    }
+
+    if (progress != s->lastCoreProgressNs) {
+        s->lastCoreProgressNs = progress;
+        s->lastProgressHostNs = nowHostNs;
+    } else {
+        const uint64_t idle = nowHostNs - s->lastProgressHostNs;
+        if (idle > s->longestZeroProgressNs) s->longestZeroProgressNs = idle;
+    }
+
+    /* D2 STAGE 2B: close a 250ms window -- streaming, bounded, no growth beyond
+     * SHADOW_D2_MAX_WINDOWS (a wait longer than ~32s would simply stop recording further window
+     * deltas; the scalar aggregates above keep working regardless). */
+    if (nowHostNs - s->windowStartHostNs >= LASECSIMUL_D2_WINDOW_NS &&
+        s->windowCount < SHADOW_D2_MAX_WINDOWS) {
+        s->windowDeltaNs[s->windowCount] = progress > s->windowStartValue
+            ? progress - s->windowStartValue : 0;
+        s->windowEndHostNs[s->windowCount] = nowHostNs;
+        ++s->windowCount;
+        s->windowStartHostNs = nowHostNs;
+        s->windowStartValue = progress;
+    }
+}
+
+/* D2 STAGE 2B: OPT-IN experimental override of the real HOST PROCESS-HEALTH BACKSTOP ceiling,
+ * purely to observe post-3s dynamics. Unset (the default): returns the unchanged
+ * LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS (3s) -- zero behavior change. This is NOT a production
+ * candidate; it exists only so this specific controlled experiment can watch what happens after
+ * the current cutoff without permanently changing default behavior. */
+static uint64_t shadowD2EffectiveCeilingNs(void)
+{
+    static bool s_read = false;
+    static uint64_t s_ceilingNs = LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS;
+    if (!s_read) {
+        const char* env = getenv("LASECSIMUL_D2_EXPERIMENTAL_CEILING_MS");
+        if (env && env[0]) {
+            char* end = NULL;
+            const long long parsedMs = strtoll(env, &end, 10);
+            if (end != env && parsedMs > 0) {
+                s_ceilingNs = (uint64_t)parsedMs * 1000000ULL;
+                printf("Qemu: [D2-SHADOW] EXPERIMENTAL ceiling override active: %lldms "
+                       "(unset default remains 3000ms -- this is NOT a production value)\n",
+                       parsedMs);
+                fflush(stdout);
+            }
+        }
+        s_read = true;
+    }
+    return s_ceilingNs;
+}
+
+static void shadowD2Report(ShadowD2State* s, uint64_t nowHostNs, bool recovered,
+                            uint64_t finalReadIndex, uint64_t finalWriteIndex)
+{
+    const uint64_t hostDurationNs = nowHostNs - s->startHostNs;
+    /* D2 STAGE 2B: serialize this whole multi-printf report against other threads' reports --
+     * see m_d2ShadowPrintLock's doc-comment. Held only across printf calls, never across a wait. */
+    if (m_d2ShadowPrintLockInitialized) qemu_mutex_lock(&m_d2ShadowPrintLock);
+    /* 0 means coreProgressNs was never observed nonzero during this wait -- no valid publication
+     * (either a pre-D2 build on the other side, or Core genuinely never got a poll in). Report
+     * that explicitly rather than a misleading zero-delta. */
+    if (s->startCoreProgressNs == 0 && s->lastCoreProgressNs == 0) {
+        printf("Qemu: [D2-SHADOW] recovered=%s no coreProgressNs publication observed during "
+               "this wait (field absent, stale build, or Core never polled)\n",
+               recovered ? "yes" : "no");
+        fflush(stdout);
+        if (m_d2ShadowPrintLockInitialized) qemu_mutex_unlock(&m_d2ShadowPrintLock);
+        return;
+    }
+    const uint64_t deltaVirtualNs = s->lastCoreProgressNs > s->startCoreProgressNs
+        ? s->lastCoreProgressNs - s->startCoreProgressNs : 0;
+    const double avgRate = hostDurationNs > 0
+        ? (double)deltaVirtualNs / (double)hostDurationNs : 0.0;
+    const uint64_t initialGapNs = s->headEventNs > s->startCoreProgressNs
+        ? s->headEventNs - s->startCoreProgressNs : 0;
+    const uint64_t finalGapNs = s->headEventNs > s->lastCoreProgressNs
+        ? s->headEventNs - s->lastCoreProgressNs : 0;
+    const uint64_t gapReductionNs = initialGapNs > finalGapNs ? initialGapNs - finalGapNs : 0;
+    const uint64_t timeToFirstSlotNs = s->firstReadIndexAdvanceHostNs
+        ? s->firstReadIndexAdvanceHostNs - s->startHostNs : 0;
+    printf("Qemu: [D2-SHADOW] recovered=%s samples=%llu initialReadIndex=%llu "
+           "initialWriteIndex=%llu finalReadIndex=%llu finalWriteIndex=%llu "
+           "timeToFirstSlotNs=%llu totalQueueFullHostNs=%llu startProgressNs=%llu "
+           "endProgressNs=%llu deltaVirtualNs=%llu avgRate(virtual/host)=%.6f "
+           "longestZeroProgressNs=%llu headEventNs=%llu initialGapNs=%llu finalGapNs=%llu "
+           "gapReductionNs=%llu\n",
+           recovered ? "yes" : "no",
+           (unsigned long long)s->sampleCount,
+           (unsigned long long)s->initialReadIndex, (unsigned long long)s->initialWriteIndex,
+           (unsigned long long)finalReadIndex, (unsigned long long)finalWriteIndex,
+           (unsigned long long)timeToFirstSlotNs, (unsigned long long)hostDurationNs,
+           (unsigned long long)s->startCoreProgressNs, (unsigned long long)s->lastCoreProgressNs,
+           (unsigned long long)deltaVirtualNs, avgRate,
+           (unsigned long long)s->longestZeroProgressNs, (unsigned long long)s->headEventNs,
+           (unsigned long long)initialGapNs, (unsigned long long)finalGapNs,
+           (unsigned long long)gapReductionNs);
+
+    /* D2 STAGE 2B: per-250ms-window deltas, for OFFLINE Policy-2 replay only -- not consulted by
+     * any decision here. Bounded to SHADOW_D2_MAX_WINDOWS entries (~32s worth); a wait longer
+     * than that only stops recording further windows, everything above still holds. */
+    {
+        uint32_t i;
+        printf("Qemu: [D2-SHADOW-WINDOWS] windowMs=250 count=%u deltas=", s->windowCount);
+        for (i = 0; i < s->windowCount; ++i) {
+            printf("%s%llu@%llu", i ? "," : "",
+                   (unsigned long long)s->windowDeltaNs[i],
+                   (unsigned long long)(s->windowEndHostNs[i] - s->startHostNs));
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+    if (m_d2ShadowPrintLockInitialized) qemu_mutex_unlock(&m_d2ShadowPrintLock);
+}
+
 bool waitForSynch(void)
 {
     if (!m_arena) {
@@ -888,14 +1099,74 @@ bool waitForSynch(void)
     {
         ++m_profileQueueWaits;
         const uint64_t waitStartHostNs = get_clock();
+        const uint64_t effectiveCeilingNs = shadowD2EffectiveCeilingNs();
+        ShadowD2State shadow;
+        shadowD2Init(&shadow, waitStartHostNs);
+        /* D2 STAGE 2B (revised): Candidate A's yield makes queue-full CONTENTION far more frequent
+         * even though it makes each episode much SHORTER -- measured directly: an unconditional
+         * per-episode print flooded output to >1MB within seconds (thousands of sub-millisecond
+         * episodes/sec from two threads), itself becoming a new observer-effect problem and a
+         * harness-parsing bottleneck. Gate ALL D2-SHADOW reporting (detection marker + resolution
+         * report) behind a duration floor -- only episodes that are already non-trivial get any
+         * print at all. This does not change what boundedness/policy-relevant data was ever
+         * collected: sub-threshold episodes were never candidates for the 250ms-window/floor
+         * calibration or the recovery-time question this experiment exists to answer. A genuine
+         * timeout always reports regardless (effectiveCeilingNs is always >> the threshold). */
+        static const uint64_t kReportThresholdNs = 50000000ULL; /* 50ms */
+        bool detectionReported = false;
         while( m_arena->queueWriteIndex - qatomic_load_acquire(&m_arena->queueReadIndex) >= QEMU_ARENA_QUEUE_DEPTH )
         {
-            if( get_clock() - waitStartHostNs >= LASECSIMUL_QUEUE_FULL_FATAL_TIMEOUT_NS )
+            const uint64_t iterNowHostNs = get_clock();
+            if( iterNowHostNs - waitStartHostNs >= effectiveCeilingNs )
             {
+                m_profileQueueWaitHostNs += get_clock() - waitStartHostNs;
+                if (m_d2ShadowPrintLockInitialized) qemu_mutex_lock(&m_d2ShadowPrintLock);
                 printf("Qemu: waitForSynch TIMEOUT (fila cheia, HOST PROCESS-HEALTH BACKSTOP) at time %llu\n",
                        (unsigned long long)(now*1000) ); fflush( stdout );
+                if (m_d2ShadowPrintLockInitialized) qemu_mutex_unlock(&m_d2ShadowPrintLock);
+                /* D2: shadow report only, AFTER the real decision above -- does not influence the
+                 * `return false` that already happened in text/logic terms above; this is purely
+                 * diagnostic output appended to the existing message. shadowD2Report() takes its
+                 * own lock internally (released above first -- this mutex is not recursive). */
+                shadowD2Report(&shadow, iterNowHostNs, false,
+                                qatomic_load_acquire(&m_arena->queueReadIndex),
+                                m_arena->queueWriteIndex);
                 return false;
             }
+            if (!detectionReported && iterNowHostNs - waitStartHostNs >= kReportThresholdNs) {
+                /* First crossing of the report threshold for this episode -- lets an external
+                 * wall watchdog anchor on "queue full genuinely started (and is non-trivial)",
+                 * without printing for the flood of sub-threshold contentions. */
+                detectionReported = true;
+                if (m_d2ShadowPrintLockInitialized) qemu_mutex_lock(&m_d2ShadowPrintLock);
+                printf("Qemu: [D2-SHADOW] queue full detected at hostNs=%llu readIndex=%llu "
+                       "writeIndex=%llu coreProgressNs=%llu headEventNs=%llu\n",
+                       (unsigned long long)waitStartHostNs,
+                       (unsigned long long)shadow.initialReadIndex,
+                       (unsigned long long)shadow.initialWriteIndex,
+                       (unsigned long long)shadow.startCoreProgressNs,
+                       (unsigned long long)shadow.headEventNs);
+                fflush(stdout);
+                if (m_d2ShadowPrintLockInitialized) qemu_mutex_unlock(&m_d2ShadowPrintLock);
+            }
+            shadowD2Sample(&shadow, iterNowHostNs);
+            /* CANDIDATE A (2026-08-29, queue-full cooperative wait): see softmmu/simuliface.c's
+             * standalone Candidate A worktree for the full rationale -- yields ONLY this thread's
+             * own OS timeslice; does not touch m_arenaOrderLock, does not release/reacquire BQL,
+             * does not advance QEMU_CLOCK_VIRTUAL, does not execute guest instructions. */
+#ifdef _WIN32
+            SwitchToThread();
+#endif
+            ++m_profileQueueWaitYields;
+        }
+        m_profileQueueWaitHostNs += get_clock() - waitStartHostNs;
+        if (detectionReported) {
+            /* D2 STAGE 2B: genuine recovery of an episode that was already reported as
+             * non-trivial -- report resolution too so recovery dynamics are captured, not just
+             * timeouts. Sub-threshold episodes (never reported as detected) stay silent. */
+            shadowD2Report(&shadow, get_clock(), true,
+                            qatomic_load_acquire(&m_arena->queueReadIndex),
+                            m_arena->queueWriteIndex);
         }
     }
     return true;
@@ -1065,6 +1336,8 @@ int simuMain( int argc, char** argv )
 
     qemu_mutex_init(&m_arenaOrderLock);
     m_arenaOrderLockInitialized = true;
+    qemu_mutex_init(&m_d2ShadowPrintLock);
+    m_d2ShadowPrintLockInitialized = true;
     if (m_arenaDescriptor) {
         qatomic_store_release(&m_arenaDescriptor->qemuReady, 1);
     }
@@ -1092,6 +1365,8 @@ int simuMain( int argc, char** argv )
         m_profileQueueWaits = 0;
         m_profileReadWaits = 0;
         m_profileMaxQueueOccupancy = 0;
+        m_profileQueueWaitYields = 0;
+        m_profileQueueWaitHostNs = 0;
     }
 
     /* period_ns precisa escalar com 2^shift, senao o heartbeat periodico (simu_event(), que faz

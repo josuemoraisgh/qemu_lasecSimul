@@ -20,18 +20,28 @@
 #define QEMU_ARENA_QUEUE_DEPTH 32
 #define QEMU_ARENA_ABI_MAGIC UINT64_C(0x4c53444e51415235) /* "LSDNQAR5" */
 #define QEMU_ARENA_ABI_MAJOR 5
-#define QEMU_ARENA_ABI_MINOR 0
+/* D2 STAGE 1 (2026-08-29, SHADOW/OBSERVATION ONLY -- see coreProgressNs below): minor bump is
+ * self-documentation; compatibility is actually enforced by the existing strict
+ * descriptorSize/arenaSize/transportSize equality checks below, mirrored from
+ * core/include/lasecsimul/qemu_arena_abi.h. */
+#define QEMU_ARENA_ABI_MINOR 1
 
 #define QEMU_ARENA_CAP_WRITE_QUEUE          (UINT64_C(1) << 0)
 #define QEMU_ARENA_CAP_ORDERED_EVENTS       (UINT64_C(1) << 1)
 #define QEMU_ARENA_CAP_SYNC_READ            (UINT64_C(1) << 2)
 #define QEMU_ARENA_CAP_MTTCG_MPSC_SERIALIZED (UINT64_C(1) << 3)
 #define QEMU_ARENA_CAP_I2C_BURST             (UINT64_C(1) << 4)
+/* D2 STAGE 1: documents coreProgressNs is present in this build's layout; not required (Stage 1
+ * is shadow-only, nothing may depend on this being negotiated). */
+#define QEMU_ARENA_CAP_CORE_PROGRESS         (UINT64_C(1) << 5)
 #define QEMU_ARENA_CAPABILITIES                                                \
     (QEMU_ARENA_CAP_WRITE_QUEUE | QEMU_ARENA_CAP_ORDERED_EVENTS |             \
      QEMU_ARENA_CAP_SYNC_READ | QEMU_ARENA_CAP_MTTCG_MPSC_SERIALIZED |        \
+     QEMU_ARENA_CAP_I2C_BURST | QEMU_ARENA_CAP_CORE_PROGRESS)
+#define QEMU_ARENA_REQUIRED_CAPABILITIES                                       \
+    (QEMU_ARENA_CAP_WRITE_QUEUE | QEMU_ARENA_CAP_ORDERED_EVENTS |             \
+     QEMU_ARENA_CAP_SYNC_READ | QEMU_ARENA_CAP_MTTCG_MPSC_SERIALIZED |        \
      QEMU_ARENA_CAP_I2C_BURST)
-#define QEMU_ARENA_REQUIRED_CAPABILITIES QEMU_ARENA_CAPABILITIES
 
 typedef struct qemuQueueEntry{
     uint64_t regAddr;
@@ -74,6 +84,14 @@ typedef struct qemuArena{
     uint32_t i2cStatus;      /* bit0 handled, bit1 address ACK */
     uint32_t i2cFirstNack;   /* UINT32_MAX quando todos os payloads deram ACK */
     uint64_t i2cStretchNs;
+
+    /* D2 STAGE 1 (2026-08-29, SHADOW/OBSERVATION ONLY -- does not affect waitForSynch()'s real
+     * 3000ms host-health timeout in this stage). Mirrors coreProgressNs in
+     * core/include/lasecsimul/qemu_arena_abi.h EXACTLY -- see that header's comment for the full
+     * semantic. Producer = Core (release store); consumer = QEMU (acquire load, this file). 0 =
+     * no valid publication observed yet this execution (Core publishes max(nowNs,1) to keep 0 an
+     * unambiguous sentinel). Zeroed by Core's existing memset()-on-open, no new reset path here. */
+    uint64_t coreProgressNs;
 } qemuArena_t;
 
 typedef struct qemuArenaDescriptor {
@@ -98,11 +116,11 @@ typedef struct qemuArenaV5Mapping {
 
 _Static_assert(sizeof(qemuQueueEntry_t) == 32,
                "QEMU arena queue entry ABI changed");
-_Static_assert(sizeof(qemuArena_t) == 1288,
+_Static_assert(sizeof(qemuArena_t) == 1296,
                "QEMU arena v5 payload ABI changed");
 _Static_assert(sizeof(qemuArenaDescriptor_t) == 88,
                "QEMU arena descriptor ABI changed");
-_Static_assert(sizeof(qemuArenaV5Mapping_t) == 1376,
+_Static_assert(sizeof(qemuArenaV5Mapping_t) == 1384,
                "QEMU arena v5 mapping ABI changed");
 
 enum esp32Actions{
