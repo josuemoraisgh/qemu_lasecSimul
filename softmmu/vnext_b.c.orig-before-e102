@@ -1,0 +1,591 @@
+#include "qemu/osdep.h"
+#include "exec/memory.h"
+#include "exec/address-spaces.h"
+#include "qemu/atomic.h"
+#include "qemu/main-loop.h"
+#include "sysemu/cpus.h"
+#include "sysemu/sysemu.h"
+#include "sysemu/runstate.h"
+#include "hw/core/cpu.h"
+#include "hw/char/esp32_uart.h"
+#include "hw/timer/esp32_timg.h"
+#include "vnext_b.h"
+
+G_NORETURN void cpu_loop_exit_restore(CPUState *cpu, uintptr_t pc);
+
+#ifdef _WIN32
+#include <windows.h>
+
+#define VNEXT_MAGIC UINT64_C(0x4C415443564E4251)
+#define VNEXT_EVENT_BYTES 64u
+#define VNEXT_LANES 16u
+#define VNEXT_DEPTH 1024u
+
+typedef struct VnextEvent { uint64_t timestamp, sequence; uint32_t kind, flags, endpoint, bytes; uint8_t payload[VNEXT_EVENT_BYTES]; } VnextEvent;
+typedef struct VnextRegion { uint64_t offset, bytes; uint32_t stride, count; } VnextRegion;
+typedef struct VnextEndpoint { uint32_t id, kind; uint64_t q2c, c2a, snapshot; uint32_t depth, stride, limit, reserved; } VnextEndpoint;
+typedef struct VnextLane { VnextRegion metadata, events; uint32_t depth, stride; } VnextLane;
+typedef struct VnextSnapshot { uint64_t publishSeq; uint8_t data[64]; } VnextSnapshot;
+typedef struct VnextResponse { uint64_t requestSeq, responseSeq; int32_t status; uint32_t bytes; uint8_t payload[64]; } VnextResponse;
+typedef struct VnextControl {
+    uint64_t magic; uint32_t major, minor; uint64_t bytes, execution;
+    uint32_t laneCount, responseCount, descriptorCount, descriptorCapacity;
+    uint64_t descriptorOffset, q2cOffset, c2aOffset, snapshotOffset;
+    uint64_t coreProgress, artifactProgress; uint32_t coreState, artifactState, coreFatal, artifactFatal;
+    uint64_t coreFatalSeq, artifactFatalSeq, capabilities; uint32_t endpointCount, snapshotCount;
+    uint64_t laneDescriptorOffset, responseOffset, snapshotDescriptorOffset, c2aDescriptorOffset;
+} VnextControl;
+
+static uint8_t *vnext_base;
+static VnextControl *vnext_control;
+static HANDLE vnext_mapping, vnext_core_event, vnext_artifact_event;
+static MemoryRegion vnext_mmio;
+static CPUState *vnext_cpus[VNEXT_LANES];
+static bool vnext_blocked[VNEXT_LANES];
+static unsigned vnext_self_test_writes;
+static bool vnext_self_test_lane1;
+static bool vnext_self_test_snapshot;
+static unsigned vnext_probe_mmio_count;
+static uint32_t vnext_lane_credit(uint32_t lane);
+static uint64_t vnext_request_seq[VNEXT_LANES];
+static bool vnext_request_waiting[VNEXT_LANES];
+static bool vnext_request_ready[VNEXT_LANES];
+static bool vnext_i2c_waiting[VNEXT_LANES];
+static uint64_t vnext_i2c_seq[VNEXT_LANES];
+static uint32_t vnext_i2c_bus[VNEXT_LANES];
+static uint8_t vnext_i2c_rx[2][32];
+static uint32_t vnext_i2c_rx_len[2], vnext_i2c_rx_pos[2];
+static uint64_t vnext_i2c_status[2];
+static uint64_t vnext_i2c_cmd[2];
+static bool vnext_trace_enabled(void)
+{
+    const char *value = getenv("LASECSIMUL_VNEXT_TRACE");
+    return value && *value && strcmp(value, "0") != 0;
+}
+static void vnext_self_test_publish(CPUState *cpu, uint64_t value);
+static uint64_t vnext_read(void *opaque, hwaddr addr, unsigned size);
+
+/* Endpoint adapter callback: the transport owns only the generic response bytes;
+ * the ESP32 peripheral owns their interpretation and timing. */
+void esp32_i2c_vnext_complete(uint32_t bus, uint32_t status, uint32_t first_nack,
+                              uint64_t stretch_ns, const uint8_t *rx, uint32_t rx_len);
+
+bool vnext_b_i2c_submit(uint32_t bus, uint32_t flags, uint64_t period_ns,
+                        const uint8_t *tx, uint32_t tx_len, uint32_t rx_len) {
+    static unsigned backpressure_reports;
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_B_I2C] submit bus=%u tx=%u rx=%u flags=%u\n", bus, tx_len, rx_len, flags);
+    }
+    if (!vnext_b_active() || bus > 1 || !tx || !tx_len || tx_len > 32 || rx_len > 32) return false;
+    CPUState *cpu = current_cpu;
+    const uint32_t lane = cpu ? cpu->cpu_index : 0;
+    if (lane >= vnext_control->laneCount || vnext_i2c_waiting[lane]) return false;
+    VnextLane *d = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset) + lane;
+    uint64_t *meta = (uint64_t *)(vnext_base + d->metadata.offset);
+    const uint64_t write = qatomic_load_acquire(&meta[0]);
+    const uint64_t read = qatomic_load_acquire(&meta[1]);
+    if (write - read >= d->depth) {
+        qatomic_store_release(&vnext_control->artifactFatal, 3);
+        qatomic_store_release(&vnext_control->artifactState, 6);
+        return false;
+    }
+    const uint32_t op_bytes = 14u + tx_len;
+    if (12u + op_bytes > VNEXT_EVENT_BYTES) return false;
+    const uint64_t seq = ++vnext_request_seq[lane];
+    vnext_i2c_seq[lane] = seq;
+    vnext_i2c_bus[lane] = bus;
+    vnext_i2c_status[bus] = 1u << 4; /* BUS_BUSY until causal completion */
+    VnextResponse *slot = (VnextResponse *)(vnext_base + vnext_control->responseOffset) + lane;
+    qatomic_store_release(&slot->requestSeq, seq);
+    VnextEvent *event = (VnextEvent *)(vnext_base + d->events.offset) + (write & (d->depth - 1));
+    memset(event, 0, sizeof(*event));
+    event->timestamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    event->kind = 11; event->endpoint = 0; event->bytes = 12u + op_bytes; event->sequence = write;
+    event->payload[0] = 1; /* generic BATCH count */
+    memcpy(event->payload + 4, &seq, sizeof(uint16_t));
+    event->payload[6] = 0; event->payload[7] = 0;
+    memcpy(event->payload + 8, &op_bytes, sizeof(uint16_t));
+    event->payload[12] = (uint8_t)bus;
+    event->payload[13] = (uint8_t)flags;
+    memcpy(event->payload + 14, &tx_len, sizeof(uint16_t));
+    memcpy(event->payload + 16, &rx_len, sizeof(uint16_t));
+    memcpy(event->payload + 18, &period_ns, sizeof(period_ns));
+    memcpy(event->payload + 26, tx, tx_len);
+    qatomic_store_release(&meta[0], write + 1);
+    vnext_i2c_waiting[lane] = true;
+    SetEvent(vnext_artifact_event);
+    if (vnext_lane_credit(lane) == 0) {
+        if (backpressure_reports++ < 8)
+            fprintf(stderr, "[VNEXT_B_I2C] final-credit lane=%u blocked\n", lane);
+        vnext_blocked[lane] = true;
+        esp32_timg_transport_pause(lane, true);
+        cpu_stop_current();
+        if (vnext_lane_credit(lane) != 0) { vnext_blocked[lane] = false; esp32_timg_transport_pause(lane, false); cpu_resume(cpu); }
+    }
+    return true;
+}
+
+static void vnext_publish_request(uint32_t lane, uint64_t address) {
+    VnextLane *d = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset) + lane;
+    uint64_t *meta = (uint64_t *)(vnext_base + d->metadata.offset);
+    const uint64_t write = qatomic_load_acquire(&meta[0]);
+    const uint64_t read = qatomic_load_acquire(&meta[1]);
+    if (write - read >= d->depth) {
+        qatomic_store_release(&vnext_control->artifactFatal, 2);
+        qatomic_store_release(&vnext_control->artifactState, 6);
+        return;
+    }
+    uint64_t seq = ++vnext_request_seq[lane];
+    VnextResponse *slot = (VnextResponse *)(vnext_base + vnext_control->responseOffset) + lane;
+    qatomic_store_release(&slot->requestSeq, seq);
+    VnextEvent *event = (VnextEvent *)(vnext_base + d->events.offset) + (write & (d->depth - 1));
+    memset(event, 0, sizeof(*event));
+    event->timestamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    event->kind = 3; event->endpoint = 0; event->bytes = sizeof(seq) + sizeof(address);
+    memcpy(event->payload, &seq, sizeof(seq));
+    memcpy(event->payload + sizeof(seq), &address, sizeof(address));
+    event->sequence = write;
+    qatomic_store_release(&meta[0], write + 1);
+    vnext_request_waiting[lane] = true;
+    SetEvent(vnext_artifact_event);
+}
+
+bool vnext_b_active(void) { return vnext_base != NULL && vnext_control != NULL; }
+
+void vnext_b_gpio_write(uint64_t address, uint64_t value) {
+    if (!vnext_b_active()) return;
+    CPUState *cpu = current_cpu;
+    /* UART TX effects are drained by a main-loop BH, where current_cpu is
+     * intentionally NULL.  They still belong to the fixed producer lane 0;
+     * use that lane's live CPU as the stop/resume owner instead of treating
+     * NULL as a resumable CPU. */
+    const uint32_t lane = cpu ? cpu->cpu_index : 0;
+    CPUState *owner = lane < VNEXT_LANES ? vnext_cpus[lane] : NULL;
+    if ((address >= UINT64_C(0x3FF53000) && address < UINT64_C(0x3FF53100)) ||
+        (address >= UINT64_C(0x3FF67000) && address < UINT64_C(0x3FF67100))) {
+        if (vnext_trace_enabled()) {
+            fprintf(stderr, "[VNEXT_PROBE] I2C write address=0x%" PRIx64 " value=0x%" PRIx64 " cpu=%d\n",
+                    address, value, owner ? owner->cpu_index : -1);
+            fflush(stderr);
+        }
+    }
+    if (vnext_probe_mmio_count < 8) {
+        if (vnext_trace_enabled()) {
+            fprintf(stderr, "[VNEXT_PROBE] MMIO write cpu=%d address=0x%" PRIx64 " value=0x%" PRIx64 "\n",
+                    owner ? owner->cpu_index : -1, address, value);
+            fflush(stderr);
+        }
+        ++vnext_probe_mmio_count;
+    }
+    if (lane >= vnext_control->laneCount) return;
+    VnextLane *d = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset) + lane;
+    uint64_t *meta = (uint64_t *)(vnext_base + d->metadata.offset);
+    const uint64_t write = qatomic_load_acquire(&meta[0]);
+    const uint64_t read = qatomic_load_acquire(&meta[1]);
+    if (write - read >= d->depth) {
+        qatomic_store_release(&vnext_control->artifactFatal, 3);
+        qatomic_store_release(&vnext_control->artifactState, 6);
+        cpu_stop_current();
+        return;
+    }
+    VnextEvent *event = (VnextEvent *)(vnext_base + d->events.offset) + (write & (d->depth - 1));
+    memset(event, 0, sizeof(*event));
+    event->timestamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    event->kind = 10; event->endpoint = 0; event->bytes = sizeof(address) + sizeof(value);
+    memcpy(event->payload, &address, sizeof(address));
+    memcpy(event->payload + sizeof(address), &value, sizeof(value));
+    event->sequence = write;
+    qatomic_store_release(&meta[0], write + 1);
+    SetEvent(vnext_artifact_event);
+    if (vnext_lane_credit(lane) == 0) {
+        vnext_blocked[lane] = true;
+        esp32_timg_transport_pause(lane, true);
+        if (cpu) {
+            cpu_stop_current();
+        } else if (owner) {
+            owner->stop = true;
+            cpu_exit(owner);
+        }
+        if (vnext_lane_credit(lane) != 0) {
+            vnext_blocked[lane] = false;
+            esp32_timg_transport_pause(lane, false);
+            if (owner) {
+                cpu_resume(owner);
+            }
+        }
+    }
+}
+
+uint64_t vnext_b_gpio_read(uint64_t address) {
+    if (!vnext_b_active() || (address != UINT64_C(0x3FF4403C) && address != UINT64_C(0x3FF44040))) return 0;
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    uint64_t value = 0;
+    memcpy(&value, s->data + (address == UINT64_C(0x3FF44040) ? sizeof(uint64_t) : 0), sizeof(value));
+    return value;
+}
+
+static bool vnext_i2c_address(uint64_t address, unsigned *bus, bool *status) {
+    if (address >= UINT64_C(0x3FF53000) && address < UINT64_C(0x3FF53100)) {
+        *bus = 0; *status = address == UINT64_C(0x3FF53008); return true;
+    }
+    if (address >= UINT64_C(0x3FF67000) && address < UINT64_C(0x3FF67100)) {
+        *bus = 1; *status = address == UINT64_C(0x3FF67008); return true;
+    }
+    return false;
+}
+
+uint64_t vnext_b_register_read(uint64_t address) {
+    if (!vnext_b_active()) return 0;
+    if (vnext_probe_mmio_count < 8) {
+        if (vnext_trace_enabled()) {
+            fprintf(stderr, "[VNEXT_PROBE] MMIO read address=0x%" PRIx64 "\n", address);
+            fflush(stderr);
+        }
+        ++vnext_probe_mmio_count;
+    }
+    unsigned bus = 0; bool status = false;
+    if (vnext_i2c_address(address, &bus, &status)) {
+        /* esp32_i2c_event() reads these registers from a virtual-clock timer callback,
+         * not from a guest MMIO callback. Never attempt cpu_loop_exit_restore() here;
+         * Core results arrive asynchronously through C2A and are consumed by vnext_resume. */
+        if (!status && (address == UINT64_C(0x3FF5301C) || address == UINT64_C(0x3FF6701C)) &&
+            vnext_i2c_rx_pos[bus] < vnext_i2c_rx_len[bus])
+            return vnext_i2c_rx[bus][vnext_i2c_rx_pos[bus]++];
+        return status ? vnext_i2c_status[bus] : vnext_i2c_cmd[bus];
+    }
+    return vnext_b_gpio_read(address);
+}
+
+static void vnext_check_responses(void) {
+    for (uint32_t lane = 0; lane < vnext_control->laneCount; ++lane) {
+        if (!vnext_request_waiting[lane]) continue;
+        VnextResponse *slot = (VnextResponse *)(vnext_base + vnext_control->responseOffset) + lane;
+        if (qatomic_load_acquire(&slot->requestSeq) != vnext_request_seq[lane] ||
+            qatomic_load_acquire(&slot->responseSeq) != vnext_request_seq[lane]) continue;
+        vnext_request_waiting[lane] = false;
+        vnext_request_ready[lane] = true;
+        qatomic_fetch_add(&vnext_control->artifactProgress, 1);
+    }
+}
+
+static void vnext_check_i2c_responses(void) {
+    for (uint32_t lane = 0; lane < vnext_control->laneCount; ++lane) {
+        if (!vnext_i2c_waiting[lane]) continue;
+        VnextResponse *slot = (VnextResponse *)(vnext_base + vnext_control->responseOffset) + lane;
+        const uint64_t seq = vnext_i2c_seq[lane];
+        if (qatomic_load_acquire(&slot->requestSeq) != seq ||
+            qatomic_load_acquire(&slot->responseSeq) != seq || slot->bytes < 20) continue;
+        uint32_t status = 0, first_nack = UINT32_MAX, rx_len = 0;
+        uint64_t stretch = 0;
+        memcpy(&status, slot->payload, 4);
+        memcpy(&first_nack, slot->payload + 4, 4);
+        memcpy(&stretch, slot->payload + 8, 8);
+        memcpy(&rx_len, slot->payload + 16, 4);
+        if (rx_len > 32 || 20u + rx_len > slot->bytes) rx_len = 0;
+        const uint32_t bus = vnext_i2c_bus[lane];
+        vnext_i2c_rx_len[bus] = rx_len;
+        vnext_i2c_rx_pos[bus] = 0;
+        if (rx_len) memcpy(vnext_i2c_rx[bus], slot->payload + 20, rx_len);
+        vnext_i2c_status[bus] = ((status & 2u) && first_nack == UINT32_MAX ? 0u : 1u) | (1u << 7);
+        esp32_i2c_vnext_complete(bus, status, first_nack, stretch, slot->payload + 20, rx_len);
+        vnext_i2c_waiting[lane] = false;
+        qatomic_store_release(&slot->requestSeq, 0);
+    }
+}
+
+static uint64_t vnext_read(void *opaque, hwaddr addr, unsigned size) {
+    (void)opaque; (void)addr; (void)size;
+    CPUState *cpu = current_cpu;
+    const uint32_t lane = cpu ? cpu->cpu_index : 0;
+    if (!cpu || lane >= vnext_control->laneCount) return 0;
+    VnextResponse *slot = (VnextResponse *)(vnext_base + vnext_control->responseOffset) + lane;
+    if (!vnext_request_ready[lane]) {
+        if (!vnext_request_waiting[lane]) {
+            vnext_publish_request(lane, 0);
+        }
+        cpu_stop_current();
+        // The I/O instruction is re-entered after the owning vCPU is resumed. No value is
+        // returned on the waiting pass and no Core wait occurs under the BQL.
+        cpu_loop_exit_restore(cpu, cpu->mem_io_pc);
+    }
+    if (!vnext_request_ready[lane] ||
+        qatomic_load_acquire(&slot->requestSeq) != vnext_request_seq[lane] ||
+        qatomic_load_acquire(&slot->responseSeq) != vnext_request_seq[lane]) {
+        cpu_stop_current();
+        cpu_loop_exit_restore(cpu, cpu->mem_io_pc);
+    }
+    uint64_t value = 0;
+    if (slot->bytes >= sizeof(value)) memcpy(&value, slot->payload, sizeof(value));
+    vnext_request_ready[lane] = false;
+    qatomic_store_release(&slot->requestSeq, 0);
+    return value;
+}
+
+static void vnext_publish_snapshot(uint64_t value) {
+    VnextSnapshot *s = (VnextSnapshot *)(vnext_base + vnext_control->snapshotOffset);
+    const uint64_t seq = qatomic_load_acquire(&s->publishSeq);
+    qatomic_store_release(&s->publishSeq, seq | 1);
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint64_t word = value + i;
+        qatomic_store_release((uint64_t *)(s->data + i * sizeof(uint64_t)), word);
+    }
+    qatomic_store_release(&s->publishSeq, (seq | 1) + 1);
+    SetEvent(vnext_artifact_event);
+}
+
+static void vnext_consume_c2a(void) {
+    VnextControl *c = vnext_control;
+    VnextRegion *descriptor = (VnextRegion *)(vnext_base + c->c2aDescriptorOffset);
+    VnextRegion *metadata = descriptor;
+    VnextRegion *events = descriptor + 1;
+    uint64_t *meta = (uint64_t *)(vnext_base + metadata->offset);
+    const uint64_t write = qatomic_load_acquire(&meta[0]);
+    uint64_t read = qatomic_load_acquire(&meta[1]);
+    while (read != write) {
+        VnextEvent *event = (VnextEvent *)(vnext_base + events->offset) + (read & (events->count - 1));
+        /* Generic C2A byte delivery: payload is deliberately opaque to the
+         * transport; the UART model owns its interpretation and FIFO state. */
+        if (event->kind == 2 && event->bytes >= 1)
+            esp32_uart_vnext_rx_byte(0, event->payload[0]);
+        if (event->kind == 10 && event->bytes >= sizeof(uint64_t) * 2) {
+            uint64_t address = 0, value = 0;
+            memcpy(&address, event->payload, sizeof(address));
+            memcpy(&value, event->payload + sizeof(address), sizeof(value));
+            unsigned bus = 0; bool status = false;
+            if (vnext_i2c_address(address, &bus, &status)) {
+                if (status) vnext_i2c_status[bus] = value;
+                else vnext_i2c_cmd[bus] = value;
+            }
+        }
+        qatomic_fetch_add(&vnext_control->artifactProgress, 1);
+        read++;
+    }
+    qatomic_store_release(&meta[1], read);
+}
+
+static bool vnext_valid(void) {
+    if (!vnext_control || vnext_control->magic != VNEXT_MAGIC || vnext_control->major != 1 ||
+        !vnext_control->execution || !vnext_control->laneCount || vnext_control->laneCount > VNEXT_LANES ||
+        vnext_control->endpointCount != 1 || vnext_control->snapshotCount > 1 ||
+        vnext_control->descriptorCapacity < 1) return false;
+    if (vnext_control->descriptorOffset + sizeof(VnextEndpoint) > vnext_control->bytes ||
+        vnext_control->laneDescriptorOffset + vnext_control->laneCount * sizeof(VnextLane) > vnext_control->bytes ||
+        (vnext_control->snapshotCount != 0 && vnext_control->snapshotOffset + sizeof(VnextSnapshot) > vnext_control->bytes)) return false;
+    VnextLane *lanes = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset);
+    for (uint32_t i = 0; i < vnext_control->laneCount; ++i) {
+        if (lanes[i].depth < 2 || lanes[i].depth > VNEXT_DEPTH || (lanes[i].depth & (lanes[i].depth - 1)) ||
+            lanes[i].stride != sizeof(VnextEvent) || lanes[i].events.stride != sizeof(VnextEvent) ||
+            lanes[i].events.count != lanes[i].depth || lanes[i].events.bytes != (uint64_t)lanes[i].depth * sizeof(VnextEvent) ||
+            lanes[i].events.offset + lanes[i].events.bytes > vnext_control->bytes) return false;
+    }
+    return true;
+}
+
+static uint32_t vnext_lane_credit(uint32_t lane) {
+    VnextLane *d = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset) + lane;
+    uint64_t *meta = (uint64_t *)(vnext_base + d->metadata.offset);
+    return d->depth - (uint32_t)(qatomic_load_acquire(&meta[0]) - qatomic_load_acquire(&meta[1]));
+}
+
+static void vnext_resume(void *opaque) {
+    (void)opaque;
+    ResetEvent(vnext_core_event);
+    vnext_check_responses();
+    vnext_check_i2c_responses();
+    vnext_consume_c2a();
+    if (qatomic_load_acquire(&vnext_control->coreState) == 3 &&
+        qatomic_load_acquire(&vnext_control->artifactState) == 2) {
+        qatomic_store_release(&vnext_control->artifactState, 3);
+        SetEvent(vnext_artifact_event);
+        while (vnext_self_test_writes && vnext_cpus[0]) {
+            vnext_self_test_writes--;
+            fprintf(stderr, "[VNEXT_B_SELFTEST] lane0 publish remaining=%u\n", vnext_self_test_writes);
+            vnext_self_test_publish(vnext_cpus[0], vnext_self_test_writes);
+        }
+        if (vnext_self_test_lane1 && vnext_cpus[1]) {
+            vnext_self_test_lane1 = false;
+            fprintf(stderr, "[VNEXT_B_SELFTEST] lane1 progress\n");
+            vnext_self_test_publish(vnext_cpus[1], UINT64_C(0x1001));
+        }
+        if (vnext_self_test_snapshot) {
+            vnext_self_test_snapshot = false;
+            vnext_publish_snapshot(UINT64_C(0x5000));
+        }
+        const char *request = getenv("LASECSIMUL_VNEXT_B_SELF_TEST_REQUESTS");
+        if (request && !vnext_request_waiting[0] && !vnext_request_ready[0]) {
+            vnext_publish_request(0, 0);
+        }
+    }
+    for (uint32_t i = 0; i < vnext_control->laneCount; ++i) {
+        if (!vnext_blocked[i] || vnext_lane_credit(i) == 0) continue;
+        vnext_blocked[i] = false;
+        esp32_timg_transport_pause(i, false);
+        if (vnext_cpus[i]) cpu_resume(vnext_cpus[i]);
+    }
+}
+
+static void vnext_write(void *opaque, hwaddr addr, uint64_t value, unsigned size) {
+    (void)opaque; (void)addr; (void)size;
+    CPUState *cpu = current_cpu;
+    const uint32_t lane = cpu ? cpu->cpu_index : 0;
+    if (lane >= vnext_control->laneCount) return;
+    VnextLane *d = (VnextLane *)(vnext_base + vnext_control->laneDescriptorOffset) + lane;
+    uint64_t *meta = (uint64_t *)(vnext_base + d->metadata.offset);
+    const uint64_t write = qatomic_load_acquire(&meta[0]);
+    const uint64_t read = qatomic_load_acquire(&meta[1]);
+    if (write - read >= d->depth) {
+        fprintf(stderr, "Qemu: VNEXT_B normal FULL invariant violated lane=%u write=%" PRIu64 " read=%" PRIu64 "\n", lane, write, read);
+        qatomic_store_release(&vnext_control->artifactFatal, 1);
+        qatomic_store_release(&vnext_control->artifactState, 5);
+        cpu_stop_current();
+        return;
+    }
+    VnextEvent *event = (VnextEvent *)(vnext_base + d->events.offset) + (write & (d->depth - 1));
+    memset(event, 0, sizeof(*event)); event->timestamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    event->kind = 1; event->endpoint = 0; event->bytes = sizeof(value); memcpy(event->payload, &value, sizeof(value));
+    event->sequence = write; qatomic_store_release(&meta[0], write + 1);
+    SetEvent(vnext_artifact_event);
+    if (vnext_lane_credit(lane) == 0) {
+        fprintf(stderr, "[VNEXT_B] final-credit lane=%u blocked\n", lane);
+        vnext_blocked[lane] = true;
+        esp32_timg_transport_pause(lane, true);
+        cpu_stop_current();
+        if (vnext_lane_credit(lane) != 0) {
+            fprintf(stderr, "[VNEXT_B] final-credit lane=%u resumed-local\n", lane);
+            vnext_blocked[lane] = false;
+            esp32_timg_transport_pause(lane, false);
+            cpu_resume(cpu);
+        }
+    }
+}
+
+static void vnext_self_test_publish(CPUState *cpu, uint64_t value) {
+    CPUState *saved = current_cpu;
+    current_cpu = cpu;
+    vnext_write(NULL, 0, value, sizeof(value));
+    current_cpu = saved;
+}
+
+static const MemoryRegionOps vnext_ops = { .read = vnext_read, .write = vnext_write,
+                                           .endianness = DEVICE_LITTLE_ENDIAN };
+
+int vnext_b_main(int argc, char **argv) {
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_PROBE] entered vnext_b_main argc=%d\n", argc);
+        fflush(stderr);
+    }
+    if (argc <= 2) { fprintf(stderr, "[VNEXT_B_DIAG] reject=argc\n"); fflush(stderr); return 1; }
+    const wchar_t *unused = NULL; (void)unused;
+    const char *mapping_name = argv[1];
+    const char *core_name = getenv("LASECSIMUL_VNEXT_B_CORE_EVENT");
+    const char *artifact_name = getenv("LASECSIMUL_VNEXT_B_ARTIFACT_EVENT");
+    if (!core_name || !artifact_name) {
+        fprintf(stderr, "[VNEXT_B_DIAG] reject=event_environment core=%s artifact=%s\n",
+                core_name ? "set" : "missing", artifact_name ? "set" : "missing");
+        fflush(stderr);
+        return 1;
+    }
+    vnext_mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, mapping_name);
+    if (!vnext_mapping) {
+        fprintf(stderr, "[VNEXT_B_DIAG] reject=open_mapping name=%s error=%lu\n",
+                mapping_name, (unsigned long)GetLastError());
+        fflush(stderr);
+        return 1;
+    }
+    vnext_base = MapViewOfFile(vnext_mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!vnext_base) {
+        fprintf(stderr, "[VNEXT_B_DIAG] reject=map_view error=%lu\n", (unsigned long)GetLastError());
+        fflush(stderr);
+        return 1;
+    }
+    vnext_control = (VnextControl *)vnext_base;
+    if (!vnext_valid()) {
+        fprintf(stderr, "[VNEXT_B_DIAG] reject=container magic=0x%016" PRIx64
+                " major=%u lanes=%u endpoints=%u bytes=%" PRIu64 "\n",
+                vnext_control->magic, vnext_control->major,
+                vnext_control->laneCount, vnext_control->endpointCount,
+                vnext_control->bytes);
+        fflush(stderr);
+        return 1;
+    }
+    vnext_core_event = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, core_name);
+    vnext_artifact_event = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, artifact_name);
+    if (!vnext_core_event || !vnext_artifact_event) {
+        fprintf(stderr, "[VNEXT_B_DIAG] reject=open_event core=%s artifact=%s error=%lu\n",
+                vnext_core_event ? "ok" : "missing", vnext_artifact_event ? "ok" : "missing",
+                (unsigned long)GetLastError());
+        fflush(stderr);
+        return 1;
+    }
+    // argv[1] is the vNext mapping name inserted by Core. Keep it as QEMU's argv[0]
+    // while removing only the host executable name; qemu_init requires argv[0] before
+    // parsing ordinary options.
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_PROBE] before qemu_init argv0=%s\n", argv[1]);
+        fflush(stderr);
+    }
+    qemu_init(argc - 1, argv + 1);
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_PROBE] after qemu_init\n");
+        fflush(stderr);
+    }
+    bool startPaused = false;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "-S") == 0) {
+            startPaused = true;
+            break;
+        }
+    }
+    if (!startPaused) {
+        if (vnext_trace_enabled()) {
+            fprintf(stderr, "[VNEXT_PROBE] runstate before vm_start=%s\n",
+                    RunState_str(runstate_get()));
+            fflush(stderr);
+        }
+        vm_start();
+        if (vnext_trace_enabled()) {
+            fprintf(stderr, "[VNEXT_PROBE] runstate after vm_start=%s\n",
+                    RunState_str(runstate_get()));
+            fflush(stderr);
+        }
+    }
+    uint32_t count = 0; CPUState *cpu;
+    CPU_FOREACH(cpu) {
+        if (cpu->cpu_index < VNEXT_LANES) {
+            vnext_cpus[cpu->cpu_index] = cpu;
+            count = MAX(count, cpu->cpu_index + 1);
+        }
+    }
+    memory_region_init_io(&vnext_mmio, NULL, &vnext_ops, NULL, "vnext-b.synthetic-write", 0x1000);
+    memory_region_add_subregion(get_system_memory(), UINT64_C(0x60000000), &vnext_mmio);
+    if (getenv("LASECSIMUL_VNEXT_B_SELF_TEST_GPIO")) {
+        uint32_t value = 1;
+        address_space_write(&address_space_memory, UINT64_C(0x3FF44004), MEMTXATTRS_UNSPECIFIED, &value, sizeof(value));
+        value = 4;
+        address_space_write(&address_space_memory, UINT64_C(0x3FF44008), MEMTXATTRS_UNSPECIFIED, &value, sizeof(value));
+        value = 4;
+        address_space_write(&address_space_memory, UINT64_C(0x3FF4400C), MEMTXATTRS_UNSPECIFIED, &value, sizeof(value));
+        value = 1;
+        address_space_write(&address_space_memory, UINT64_C(0x3FF44020), MEMTXATTRS_UNSPECIFIED, &value, sizeof(value));
+    }
+    if (qemu_add_wait_object(vnext_core_event, vnext_resume, NULL) != 0) return 1;
+    qatomic_store_release(&vnext_control->artifactState, 2);
+    SetEvent(vnext_artifact_event);
+    const char *self_test = getenv("LASECSIMUL_VNEXT_B_SELF_TEST_WRITES");
+    if (self_test) vnext_self_test_writes = (unsigned)strtoul(self_test, NULL, 10);
+    vnext_self_test_lane1 = getenv("LASECSIMUL_VNEXT_B_SELF_TEST_LANE1") != NULL;
+    vnext_self_test_snapshot = getenv("LASECSIMUL_VNEXT_B_SELF_TEST_SNAPSHOT") != NULL;
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_PROBE] before qemu_main_loop\n");
+        fflush(stderr);
+    }
+    int status = qemu_main_loop();
+    if (vnext_trace_enabled()) {
+        fprintf(stderr, "[VNEXT_PROBE] qemu_main_loop returned status=%d\n", status);
+        fflush(stderr);
+    }
+    return status;
+}
+#else
+int vnext_b_main(int argc, char **argv) { (void)argc; (void)argv; return 1; }
+#endif
